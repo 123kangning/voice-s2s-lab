@@ -17,7 +17,7 @@ REALTIME_PRICES: dict[str, tuple[float, float, float, float, bool]] = {
     "qwen-audio-3.1-realtime-plus": (5, 40, 40, 150, False),
 }
 
-# DeepSeek，美元/百万 token：缓存未命中输入、缓存命中输入、输出（高峰价，来自第三方转述，未在官网核实）
+# DeepSeek，美元/百万 token：缓存未命中输入、缓存命中输入、输出（高峰价，2026-12-09 在官方价格页核实）
 DEEPSEEK_PRICES: dict[str, tuple[float, float, float]] = {
     "deepseek-flash": (0.30, 0.006, 1.20),
     "deepseek-v4-pro": (1.32, 0.044, 3.96),

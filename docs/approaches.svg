@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="322" viewBox="0 0 900 322" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans SC', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 1 L9 5 L0 9" fill="none" stroke="#9ca3af" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="899" height="321" rx="16" fill="#ffffff" stroke="#e5e7eb"/>
+
+  <g transform="translate(0,-26)">
+  <!-- 级联 -->
+  <text x="36" y="92" font-size="18" font-weight="600" fill="#111827">级联</text>
+  <text x="36" y="114" font-size="12" fill="#6b7280">三个服务接力</text>
+  <text x="36" y="134" font-size="12" font-weight="600" fill="#4b5563">首音约 2.8 秒</text>
+
+  <rect x="150" y="84" width="84" height="36" rx="18" fill="#f3f4f6"/>
+  <text x="192" y="107" font-size="13" fill="#374151" text-anchor="middle">用户说话</text>
+
+  <rect x="264" y="70" width="140" height="64" rx="12" fill="#ffffff" stroke="#d1d5db"/>
+  <text x="334" y="98" font-size="15" font-weight="600" fill="#111827" text-anchor="middle">语音识别</text>
+  <text x="334" y="118" font-size="12" fill="#6b7280" text-anchor="middle">声音转成文字</text>
+
+  <rect x="434" y="70" width="140" height="64" rx="12" fill="#ffffff" stroke="#d1d5db"/>
+  <text x="504" y="98" font-size="15" font-weight="600" fill="#111827" text-anchor="middle">文本大模型</text>
+  <text x="504" y="118" font-size="12" fill="#6b7280" text-anchor="middle">看文字，决定做什么</text>
+
+  <rect x="604" y="70" width="140" height="64" rx="12" fill="#ffffff" stroke="#d1d5db"/>
+  <text x="674" y="98" font-size="15" font-weight="600" fill="#111827" text-anchor="middle">语音合成</text>
+  <text x="674" y="118" font-size="12" fill="#6b7280" text-anchor="middle">文字读成声音</text>
+
+  <rect x="774" y="84" width="90" height="36" rx="18" fill="#f3f4f6"/>
+  <text x="819" y="107" font-size="13" fill="#374151" text-anchor="middle">听到回复</text>
+
+  <g stroke="#9ca3af" stroke-width="1.6" marker-end="url(#arrow)">
+    <line x1="236" y1="102" x2="260" y2="102"/>
+    <line x1="406" y1="102" x2="430" y2="102"/>
+    <line x1="576" y1="102" x2="600" y2="102"/>
+    <line x1="746" y1="102" x2="770" y2="102"/>
+  </g>
+
+  <text x="334" y="160" font-size="12" fill="#b45309" text-anchor="middle">可能听错字：报修 → 报销</text>
+  <text x="504" y="160" font-size="12" fill="#9ca3af" text-anchor="middle">只能看到听错的字</text>
+
+  <line x1="36" y1="196" x2="864" y2="196" stroke="#f3f4f6" stroke-width="1.5"/>
+
+  <!-- 端到端 -->
+  <text x="36" y="262" font-size="18" font-weight="600" fill="#111827">端到端</text>
+  <text x="36" y="284" font-size="12" fill="#6b7280">一个模型</text>
+  <text x="36" y="304" font-size="12" font-weight="600" fill="#047857">首音约 1.8 秒</text>
+
+  <rect x="150" y="254" width="84" height="36" rx="18" fill="#f3f4f6"/>
+  <text x="192" y="277" font-size="13" fill="#374151" text-anchor="middle">用户说话</text>
+
+  <rect x="264" y="240" width="480" height="64" rx="12" fill="#ecfdf5" stroke="#a7f3d0"/>
+  <text x="504" y="268" font-size="15" font-weight="600" fill="#065f46" text-anchor="middle">实时语音模型</text>
+  <text x="504" y="288" font-size="12" fill="#047857" text-anchor="middle">直接听原始声音 · 决定做什么 · 直接说出来</text>
+
+  <rect x="774" y="254" width="90" height="36" rx="18" fill="#f3f4f6"/>
+  <text x="819" y="277" font-size="13" fill="#374151" text-anchor="middle">听到回复</text>
+
+  <g stroke="#9ca3af" stroke-width="1.6" marker-end="url(#arrow)">
+    <line x1="236" y1="272" x2="260" y2="272"/>
+    <line x1="746" y1="272" x2="770" y2="272"/>
+  </g>
+  </g>
+</svg>
