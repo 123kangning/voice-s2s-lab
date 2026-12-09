@@ -46,6 +46,22 @@ https://github.com/user-attachments/assets/e0f345bb-eb83-4d79-b61a-e0aec3b523c2
 
 代码都不长：端到端在 [`e1_omni.py`](src/voice_s2s_lab/e1_omni.py)，级联在 [`e0_cascade.py`](src/voice_s2s_lab/e0_cascade.py)，虚拟会议室和工具在 [`room.py`](src/voice_s2s_lab/room.py)，浏览器 Demo 在 [`demo.py`](src/voice_s2s_lab/demo.py)。每一步具体收发什么消息，看 [docs/e1-protocol.md](docs/e1-protocol.md)。
 
+## 部署在哪
+
+Agent 放云端还是放会议室主机，其实都行，跟用级联还是端到端没关系。Agent 干的活不多，就是转发声音、执行工具，放哪儿速度和功能都差不多。真正要想的是两件事：以后改了代码，是改一处就行，还是每台主机都得更新一遍；密钥和提示词放在会议室的机器上，放不放心。
+
+![上半是 Agent 在云端（我之前的级联 + LangGraph 项目），下半是 Agent 在会议室主机（本仓库 Demo 的形态）](docs/deployment.svg)
+
+| | Agent 在云端 | Agent 在会议室主机 |
+|---|---|---|
+| 发布维护 | 一份，改完立刻全量生效，好灰度好回滚 | 每台主机一份，要逐台推送，难免有旧版本 |
+| 密钥和提示词 | 不出机房 | 要下发到主机，用临时 Key 降低风险 |
+| 级联的会话状态 | 多实例时要放 Redis | 进程内存就够 |
+| 声音路径 | 多绕一次自己的服务器 | 直连模型 |
+| 出故障 | 一处挂，所有会议室受影响 | 只影响一间 |
+
+- 落地时，长期 Key 不下发到主机，云端每次通话前发一个临时 Key。实测百炼的临时 Key 只在建连时校验，过期不会打断通话，有效期 60 秒就够。Demo 为了简单，直接用本机 `.env` 里的长期 Key。
+
 ## 试一下
 
 ### 交给 AI 编程助手
@@ -87,3 +103,7 @@ uv run python -m voice_s2s_lab.demo
 - 401：Key 不完整，或百炼没开通、地域不是北京。
 - 8765 被占用：上一个 Demo 还没关。
 - 页面没反应：看地址栏是否允许了麦克风。
+
+## 参与
+
+跑不通或者发现说得不对的地方，欢迎提 Issue。想自己加点东西，fork 下来随便改，觉得合适也可以提个 PR；觉得有用的话，顺手点个 Star 也行。

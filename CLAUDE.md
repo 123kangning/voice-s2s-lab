@@ -11,6 +11,7 @@
 - **刻意不加兜底逻辑**（人工二次确认、参数白名单校验、"不支持就拦截"之类）：实验测的是模型本身的能力。
 - **保持轻量**：不做语音唤醒（2026-12-09 讨论过流式 ASR 听唤醒词 / 本地唤醒模型两种方案，用户决定不做）。
 - key 放在 `.env`（已加入 gitignore），缺 key 时直接报错退出。
+- **对外文章**（README、公司内推文档）要通俗、有趣、让读者有成就感，读者是程序员，不解释常识。没用到的技术不提，不绑死某个厂商的专有方案，细节留在本文件。不显得在要 Star，也不自满。
 
 ## 已确定的决策
 
@@ -18,6 +19,7 @@
 2. E0 的文本模型默认 `deepseek-v4-pro`（2026-12-09）；Flash 只做对照。
 3. 第一阶段只做 E0 + E1。E2（半级联：端到端模型做前台，需要办事时委托文本 LLM）等有了数据再决定。
 4. DeepSeek 用官方 API。
+5. 部署位置（2026-12-09 定）：Agent 放云端还是会议室主机都可行，和级联 / 端到端无关，不争对错。真正要想的是发布维护（一份 vs 每台主机一份）和密钥、提示词放不放心。旧项目（级联 + 云端 LangGraph 多实例 + Redis）搬到端侧 LangGraph 照样能用，单进程内存存会话即可；端到端的对话历史由模型服务按会话保存，本地不用存。Demo 是主机形态只为能独立跑起来。若放主机：只放临时 Key，长期 Key 单独建、只开实时模型权限，临时 Key 有效期 60 秒；连接用 WebSocket、换凭证做成独立环节，不推荐 AOQ（百炼专有 SDK）。私有化（内网部署 Qwen3-Omni）先不做，开源实时服务在工具调用、自动判停、打断上不完整。README「部署在哪」和 `docs/deployment.svg` 是对外说法：只讲 Agent 放哪，不扯工具和设备在哪执行；没实测、说不准的不写；不提 WebRTC / AOQ / 私有化。
 
 ## 现状
 
@@ -33,6 +35,7 @@
 - workspace 可选：不填时 SDK 回退公共网关 `dashscope.aliyuncs.com` 并打一条 warning，omni 和 qwen-audio 实时模型都能用。
 - E1 的 `session.update` 按原始事件格式直接发送（`e1_omni._session_config`），服务端接受 `audio.input/output.format`、`turn_detection: null` 和 OpenAI 格式的 tools。工具调用看 `response.function_call_arguments.done`，回填 `function_call_output` 后再 `response.create`。调用工具的那一轮也可能出语音（omni 常先说"好的，这就……"）。
 - Demo 的服务端 VAD（2026-12-09 实测）：不传 `turn_detection` 时为 `{type: server_vad, threshold: 0.5, silence_duration_ms: 800}`。用户开口（`speech_started`）时服务端会结束正在进行的 response；调工具后服务端不会自己继续，必须 `response.create`。手动 `response.create` 若在用户开口后才到，用户说完时服务端报 `invalid_request_error`（`param: input_audio_buffer.speech_stopped`）且不回答，`demo.py` 用 `owe_reply` 补答。
+- 临时 API Key（2026-12-09 实测）：`POST https://dashscope.aliyuncs.com/api/v1/tokens?expire_in_seconds=N`（Bearer 长期 Key，N 取 1～1800，默认 60）返回 `st-` 开头的 `token`。它放进 Realtime WebSocket 握手的 `Authorization: Bearer` 能正常建连对话；只在建连时校验，5 秒过期后等 20 秒再发请求仍正常。官方文档只说临时 Key 用于不可信环境、WebSocket 页只写「不要把长期 Key 放进客户端」并链到临时 Key 页，没明写可用于 WebSocket；官方明写的客户端方案是 AOQ（`/api/v1/webrtc/realtime` 换 token + AOQ SDK）。临时 Key 继承长期 Key 全部权限、不能提前作废。
 - SDK 收到服务端 `error` 事件会抛 `DashScopeError`（事件不会交给循环）；`invalid_request_error` 不断开连接，其他类型会断开。SDK 读超时默认 300 秒，无心跳、无重连。
 - DeepSeek：`base_url=https://api.deepseek.com`。`deepseek-flash` = DeepSeek-V4.1-Flash-1017（旧名 `deepseek-v4-flash` 仍可用，会路由到它）；`deepseek-v4-pro` 官方公告说会改走 V4.1-Flash，但价格页仍单列 V4-Pro-0813，2026-12-09 实测两个名字的 `system_fingerprint`、temperature=0 的输出、速度都不同，确实是两个模型。非高峰半价（北京时间工作日 9–12、14–18 点为高峰）。思考模式默认开启，关闭：`extra_body={"thinking": {"type": "disabled"}}`。
 - 输入音频：TTS 会把「HDMI」读成「HD MI」，`synth.SPELL_OUT` 合成时用 SSML `<say-as interpret-as="characters">` 连读（用户人耳确认）。「报修」→「报销」（c45）、「签出」→「迁出」（m02-4）、「无线」→「无限」（x14）、「二十」→「二10」（x17）是 ASR 识别错，用户听过读音正常，属于 ASR 的真实弱点，保留。分析 E0 失败时先看转写。
