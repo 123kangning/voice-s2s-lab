@@ -120,6 +120,19 @@ def test_ac_settings_power_on_ac_when_off():
     assert room.state["ac"]["on"] is True and room.state["ac"]["fan_speed"] == "low"
 
 
+def test_execute_json_rejects_bad_arguments_without_raising():
+    room = Room()
+    missing = json.loads(room.execute_json("set_light", "{}"))
+    assert missing["ok"] is False and "on" in missing["error"]
+    assert room.state["light_on"] is False
+    bad_level = json.loads(room.execute_json("set_volume", '{"level": "abc"}'))
+    assert bad_level["ok"] is False
+    assert room.state["volume"] == 50
+    not_object = json.loads(room.execute_json("set_light", "[]"))
+    assert not_object["ok"] is False and "JSON object" in not_object["error"]
+    assert room.state["light_on"] is False
+
+
 def test_parse_args_keeps_raw_on_invalid():
     assert parse_args('{"on": true}') == {"on": True}
     assert parse_args("oops") == {"_raw": "oops"}
@@ -350,6 +363,10 @@ def _demo(events):
     demo.session = _FakeRealtime(events)
     demo.ending = False
     demo.rounds = 0
+    demo.owe_reply = False
+    demo.response_open = 0
+    demo.create_inflight = False
+    demo.log = None
     demo.speech_stopped_at = None
     demo.first_audio_sent = False
     demo.pushed = []
@@ -382,3 +399,135 @@ def test_demo_does_not_request_a_response_past_max_rounds():
     assert demo.session.responses == E1_MAX_ROUNDS
     assert {"type": "assistant_done", "final": True} in demo.pushed
     assert not any(isinstance(m, dict) and m.get("type") == "error" for m in demo.pushed)
+
+
+def test_demo_skips_tools_of_a_cancelled_response():
+    demo = _demo([
+        {"type": "input_audio_buffer.speech_stopped"},
+        {
+            "type": "response.function_call_arguments.done",
+            "name": "set_light",
+            "arguments": '{"on": true}',
+            "call_id": "c1",
+        },
+        {
+            "type": "response.done",
+            "response": {
+                "status": "cancelled",
+                "status_details": {"type": "cancelled", "reason": "turn_detected"},
+            },
+        },
+        {
+            "type": "response.function_call_arguments.done",
+            "name": "set_volume",
+            "arguments": '{"level": 40}',
+            "call_id": "c2",
+        },
+        {"type": "response.done", "response": {"status": "completed"}},
+    ])
+    demo._read_events()
+    assert demo.room.state["light_on"] is False  # 被打断的开灯没有执行
+    assert demo.room.state["volume"] == 40  # 之后服务端自动回答的那一轮照常执行
+    assert demo.session.responses == 1
+    tools = [m for m in demo.pushed if isinstance(m, dict) and m.get("type") == "tool"]
+    assert [m["name"] for m in tools] == ["set_volume"]
+    assert not any(isinstance(m, dict) and m.get("type") == "error" for m in demo.pushed)
+
+
+def test_demo_answers_when_the_server_drops_a_turn_after_the_response_ended():
+    from dashscope.errors import DashScopeError
+
+    demo = _demo([
+        {"type": "response.created", "response": {"id": "r1"}},
+        {"type": "response.done", "response": {"status": "completed"}},
+    ])
+
+    raised = False
+
+    def events():
+        nonlocal raised
+        if raised:
+            return
+        yield from demo.session._events
+        raised = True
+        raise DashScopeError(
+            "speech stopped",
+            body={"error": {"type": "invalid_request_error", "param": "input_audio_buffer.speech_stopped"}},
+        )
+
+    demo.session.events = events
+    demo._read_events()
+    assert demo.session.responses == 1  # 上一轮已经结束，错误到来后立刻补答
+    assert not any(isinstance(m, dict) and m.get("type") == "error" for m in demo.pushed)
+
+
+def test_demo_still_answers_an_owed_turn_when_the_followup_is_cancelled():
+    demo = _demo([
+        {
+            "type": "response.function_call_arguments.done",
+            "name": "set_light",
+            "arguments": '{"on": true}',
+            "call_id": "c1",
+        },
+        {"type": "response.created", "response": {"id": "r1"}},
+        {"type": "response.done", "response": {"status": "cancelled"}},
+    ])
+    demo.owe_reply = True
+    demo._read_events()
+    assert demo.room.state["light_on"] is False
+    assert demo.session.responses == 1
+    assert not any(isinstance(m, dict) and m.get("type") == "error" for m in demo.pushed)
+
+
+def test_demo_log_records_a_dropped_turn(tmp_path):
+    from dashscope.errors import DashScopeError
+
+    from voice_s2s_lab.demo_log import SessionLog, summarize_server
+
+    assert summarize_server({"type": "response.audio.delta", "delta": "aaaa"}) is None
+    done = summarize_server({
+        "type": "response.done",
+        "response": {
+            "id": "resp_1",
+            "status": "cancelled",
+            "status_details": {"type": "cancelled", "reason": "turn_detected"},
+            "output": [{"type": "function_call", "name": "set_light", "arguments": '{"on": true}', "audio": "secret"}],
+        },
+    })
+    assert done["status"] == "cancelled"
+    assert "audio" not in done["output"][0]
+    assert SessionLog(tmp_path / "redact.jsonl").write("·", "note", message="sk-secretkey") or True
+    assert "sk-***" in (tmp_path / "redact.jsonl").read_text(encoding="utf-8")
+    assert "sk-secretkey" not in (tmp_path / "redact.jsonl").read_text(encoding="utf-8")
+
+    demo = _demo([
+        {"type": "response.audio.delta", "delta": "aaaa"},
+        {"type": "response.created", "response": {"id": "r1"}},
+        {"type": "response.done", "response": {"id": "r1", "status": "completed", "output": []}},
+    ])
+    demo.log = SessionLog(tmp_path / "session.jsonl")
+    raised = False
+
+    def events():
+        nonlocal raised
+        if raised:
+            return
+        yield from demo.session._events
+        raised = True
+        raise DashScopeError(
+            "speech stopped",
+            body={"error": {
+                "type": "invalid_request_error",
+                "param": "input_audio_buffer.speech_stopped",
+                "message": "no response was created",
+            }},
+        )
+
+    demo.session.events = events
+    demo._read_events()
+    demo.log.close()
+    rows = [json.loads(line) for line in (tmp_path / "session.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert not any(row["type"] == "response.audio.delta" for row in rows)
+    assert any(row["dir"] == "←" and row["type"] == "_sdk_error" and row["error"]["param"] == "input_audio_buffer.speech_stopped" for row in rows)
+    assert any(row["dir"] == "·" and row["type"] == "owe_reply" and row["action"] == "create" for row in rows)
+    assert any(row["dir"] == "→" and row["type"] == "response.create" for row in rows)

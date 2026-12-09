@@ -29,6 +29,7 @@ from websockets.datastructures import Headers
 from websockets.http11 import Request, Response
 
 from voice_s2s_lab.config import dashscope_client, dashscope_config
+from voice_s2s_lab.demo_log import SessionLog, sdk_error_fields
 from voice_s2s_lab.e1_omni import MAX_ROUNDS, OmniRunner
 from voice_s2s_lab.room import Room, parse_args
 
@@ -73,7 +74,10 @@ class DemoSession:
         self.config = config
         self.ending = False  # 模型已调用 end_call，等道别那一轮说完就挂断
         self.rounds = 0  # 这次用户开口后模型已生成几次；到上限就不再 response.create
-        self.owe_reply = False  # 用户的话在我们手动发起的 response 进行中被判停，服务端没回答，要补一次
+        self.owe_reply = False  # 用户的话在我们手动发起的 response 进行中被判停，服务端没自动回答，要补一次
+        self.response_open = 0  # 已收到 response.created、还没收到 response.done 的个数
+        self.create_inflight = False  # 已发出 response.create，服务端还没确认
+        self.log: SessionLog | None = None
         self.speech_stopped_at: float | None = None
         self.first_audio_sent = False
 
@@ -82,19 +86,32 @@ class DemoSession:
         asyncio.run_coroutine_threadsafe(self.ws.send(data), self.loop)
 
     def start(self) -> None:
+        self.log = SessionLog.open()
+        print(f"排查日志：{self.log.display}", flush=True)
         self.session.connect()
         self.session.send_event({"type": "session.update", "session": self.config})
+        self._log("→", "session.update")
         threading.Thread(target=self._read_events, daemon=True).start()
         self.push({"type": "state", "state": self.room.state})
 
     def close(self) -> None:
         self.session.close()
+        self._log("·", "close")
+        if self.log is not None:
+            self.log.close()
+            self.log = None
+
+    def _log(self, direction: str, kind: str, **fields: Any) -> None:
+        if self.log is not None:
+            self.log.write(direction, kind, **fields)
 
     def _read_events(self) -> None:
         calls: list[dict[str, Any]] = []
         spoke = False  # 这一轮 response 是否已经出过声音
         try:
             for event in self._events():
+                if self.log is not None:
+                    self.log.server(event)
                 kind = event.get("type")
                 if kind == "input_audio_buffer.speech_started":
                     self.rounds = 0  # 新的一句，轮数重新算
@@ -114,7 +131,18 @@ class DemoSession:
                     self.push({"type": "assistant_delta", "text": event.get("delta", "")})
                 elif kind == "response.function_call_arguments.done":
                     calls.append(event)
+                elif kind == "response.created":
+                    self.create_inflight = False
+                    self.response_open += 1
                 elif kind == "response.done":
+                    self._note_response_closed()
+                    if (event.get("response") or {}).get("status") == "cancelled":
+                        # 用户开口打断。calls 里可能已有工具：不执行、不回填。
+                        # 若这句新的话服务端没自动回答，再补一次。
+                        calls = []
+                        spoke = False
+                        self._answer_if_owed()
+                        continue
                     self.rounds += 1
                     self.push({"type": "assistant_done"})
                     if self.ending:  # 道别那一轮说完了
@@ -134,13 +162,15 @@ class DemoSession:
                     elif self.owe_reply:
                         self._respond()
                     spoke = False
-                elif kind == "error":
-                    message = json.dumps(event.get("error"), ensure_ascii=False)
-                    if "auth" in message.lower() or "apikey" in message.lower():
-                        message += "\n" + KEY_HINT
-                    self.push({"type": "error", "message": message})
-        except Exception as exc:  # 连接断开等，告诉页面
-            self.push({"type": "error", "message": f"{type(exc).__name__}: {exc}"})
+        except Exception as exc:  # 连接断开或读事件时自己的代码出错：告诉页面，并关掉实时会话
+            message = f"{type(exc).__name__}: {exc}"
+            self._log("·", "reader_error", name=type(exc).__name__, message=str(exc)[:300])
+            lowered = message.lower()
+            # 只有鉴权失败才提示去查 Key；限流等其他错误不要带上这句
+            if "401" in lowered or "auth" in lowered or "apikey" in lowered:
+                message += "\n" + KEY_HINT
+            self.push({"type": "error", "message": message})
+            self.session.close()  # 浏览器下一包音频会发送失败，页面显示「连接已断开」，而不是一直停在思考中
 
     def _events(self):
         """读服务端事件。请求类错误（invalid_request_error）SDK 会抛出但不断开连接，处理后接着读。"""
@@ -150,17 +180,35 @@ class DemoSession:
                 return
             except DashScopeError as exc:
                 error = (exc.body if isinstance(exc.body, dict) else {}).get("error") or {}
+                self._log("←", "_sdk_error", **sdk_error_fields(exc.body))
                 if error.get("type") != "invalid_request_error":
                     raise
                 if error.get("param") == "input_audio_buffer.speech_stopped":
                     # 我们手动发起的 response 还没说完时用户又说了一句：这句已经进了历史，但服务端没自动回答
                     self.owe_reply = True
+                    self._answer_if_owed()  # 当前 response 已经结束时，不会再有 response.done 来触发补答
                 else:
                     self.push({"type": "error", "message": json.dumps(error, ensure_ascii=False)})
 
     def _respond(self) -> None:
         self.owe_reply = False  # 新的 response 会带上历史里所有用户的话
+        self.create_inflight = True
+        self._log("→", "response.create")
         self.session.create_response()
+
+    def _note_response_closed(self) -> None:
+        self.create_inflight = False
+        if self.response_open:
+            self.response_open -= 1
+
+    def _answer_if_owed(self) -> None:
+        """服务端没自动回答这句，且当前没有进行中的 response 时立刻补。"""
+        if not self.owe_reply:
+            return
+        action = "create" if self.response_open == 0 and not self.create_inflight else "wait"
+        self._log("·", "owe_reply", action=action, response_open=self.response_open, create_inflight=self.create_inflight)
+        if action == "create":
+            self._respond()
 
     def _since_stop(self) -> int | None:
         """距离判定用户说完过了多少毫秒，给页面画时间线。"""
@@ -170,13 +218,16 @@ class DemoSession:
         for call in calls:
             if call["name"] == "end_call":
                 self.ending = True
+                self._log("·", "tool", name="end_call", ok=True)
                 self.push({"type": "tool", "name": "end_call", "args": {}, "result": {"ok": True}, "ms": self._since_stop()})
                 self.session.create_item({"type": "function_call_output", "call_id": call["call_id"], "output": '{"ok": true}'})
                 continue
             arguments = call.get("arguments") or "{}"
             output = self.room.execute_json(call["name"], arguments)
+            result = json.loads(output)
+            self._log("·", "tool", name=call["name"], ok=result.get("ok"), error=result.get("error"))
             self.push({"type": "tool", "name": call["name"], "args": parse_args(arguments),
-                       "result": json.loads(output), "ms": self._since_stop()})
+                       "result": result, "ms": self._since_stop()})
             self.session.create_item({"type": "function_call_output", "call_id": call["call_id"], "output": output})
         self.push({"type": "state", "state": self.room.state})
 
@@ -203,7 +254,7 @@ async def main(open_browser: bool) -> None:
 
     async with serve(handle, "localhost", PORT, process_request=_serve_page, max_size=None):
         url = f"http://localhost:{PORT}"
-        print(f"Demo 已启动：{url}  （模型 {cfg.omni_model}，Ctrl+C 退出）")
+        print(f"Demo 已启动：{url}  （模型 {cfg.omni_model}，排查日志在 logs/demo/，Ctrl+C 退出）")
         if open_browser:
             webbrowser.open(url)
         await asyncio.Future()

@@ -4,6 +4,7 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 results/*
+logs/
 !results/README.md
 !results/20261209-170101/
 !results/20261209-170101/**

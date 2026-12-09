@@ -174,12 +174,20 @@ class Room:
         return {"ok": True}
 
     def execute_json(self, name: str, arguments: str) -> str:
-        """模型给的参数是 JSON 字符串；解析失败也如实返回错误给模型。"""
+        """模型给的参数是 JSON 字符串；解析失败或参数不对也如实返回错误给模型，不抛异常。"""
         try:
             args = json.loads(arguments or "{}")
         except json.JSONDecodeError:
             return json.dumps({"ok": False, "error": "arguments is not valid JSON"}, ensure_ascii=False)
-        return json.dumps(self.execute(name, args), ensure_ascii=False)
+        if not isinstance(args, dict):
+            return json.dumps({"ok": False, "error": "arguments is not a JSON object"}, ensure_ascii=False)
+        try:
+            result = self.execute(name, args)
+        except (KeyError, TypeError, ValueError) as exc:
+            return json.dumps(
+                {"ok": False, "error": f"bad arguments: {type(exc).__name__}: {exc}"}, ensure_ascii=False
+            )
+        return json.dumps(result, ensure_ascii=False)
 
 
 def parse_args(arguments: str) -> dict[str, Any]:

@@ -77,7 +77,7 @@ cp .env.example .env     # Windows：copy .env.example .env
 uv run python -m voice_s2s_lab.demo
 ```
 
-浏览器打开 http://localhost:8765。点圆球开始通话，允许麦克风，直接说，停一下它就会答。它说话时可以插话。说「挂了」「再见」或点「挂断」结束。刷新页面，会议室回到初始状态。终端按 `Ctrl+C` 关掉。
+浏览器打开 http://localhost:8765。点圆球开始通话，允许麦克风，直接说，停一下它就会答。它说话时可以插话。说「挂了」「再见」或点「挂断」结束。刷新页面，会议室回到初始状态。终端按 `Ctrl+C` 关掉。每次通话另写一份排查日志，路径打在终端里，格式见 [docs/demo-event-log.md](docs/demo-event-log.md)。
 
 可以试试：「开灯」「空调调到二十六度」「声音太小了」「切到 HDMI」「如果电视关着就把灯打开」，或者连着说「打开空调」「再低两度」「算了还是关掉吧」。
 
