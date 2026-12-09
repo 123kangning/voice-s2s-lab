@@ -79,9 +79,8 @@ uv run python -m voice_s2s_lab.demo
 
 ```bash
 uv run pytest -q
-uv run python -m voice_s2s_lab.synth
-uv run python -m voice_s2s_lab.bench --exp e0 e1 --cases c06,x06,m02
-uv run python -m voice_s2s_lab.bench --exp e0 e1 --repeat 3
+uv run python -m voice_s2s_lab.bench --exp e0 e1 --cases c06,x06,m02   # 先跑 3 条
+uv run python -m voice_s2s_lab.bench --exp e0 e1 --repeat 3            # 全量，大约 1 小时
 ```
 
-合成录音只需一次。全量大约 1 小时。结果写到 `results/<时间戳>/`，默认不进 Git。判分看这一轮结束后的设备状态，不规定必须调哪几个工具。同一句再说一遍时，状态已经是要的结果就算通过。
+输入录音已经在 `data/audio/`，不用再合成。全量是把全部用例在两条路线上各跑 3 次，会调用模型、产生费用。结果写到 `results/<时间戳>/`，默认不进 Git。判分看这一轮结束后的设备状态，不规定必须调哪几个工具。同一句再说一遍时，状态已经是要的结果就算通过。
