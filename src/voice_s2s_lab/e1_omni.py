@@ -2,7 +2,7 @@
 
 关掉服务端 VAD（turn_detection=null），说完后手动 commit + response.create，
 让「用户何时说完」与 E0 一致，都由测试脚本在 t0 时刻决定，只比较模型侧的时延。
-调用工具的那一轮模型不出语音（文档说明），要回填工具结果再 response.create 一轮才有声音。
+模型调用工具后，要回填工具结果再 response.create 一轮，才会说出结果（调工具的同一轮也可能先说一句「好的，这就……」）。
 
 时间线（相对 t0）：
   llm_first_token_ms  每一轮 response 的首个内容事件（音频 / 文字 / 工具参数增量）
