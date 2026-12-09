@@ -1,0 +1,793 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>星河厅 · 虚拟会议室语音体验</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #17130f; color: #f5efe6;
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  #scene { position: fixed; inset: 0; }
+  .glass { background: rgba(30, 25, 20, .46); border: 1px solid rgba(255, 240, 220, .12); border-radius: 16px;
+    backdrop-filter: blur(18px) saturate(1.3); -webkit-backdrop-filter: blur(18px) saturate(1.3);
+    box-shadow: 0 10px 40px rgba(0, 0, 0, .25); }
+  .muted { color: rgba(245, 239, 230, .55); }
+
+  /* 左上：会议室名与设备状态 */
+  #info { position: fixed; top: 20px; left: 20px; padding: 14px 18px; max-width: 420px; }
+  #info h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: 1px; display: flex; align-items: center; gap: 10px; }
+  #info .sub { font-size: 12px; margin-top: 3px; }
+  .badge { font-size: 12px; font-weight: 500; padding: 2px 9px; border-radius: 20px; letter-spacing: 0; }
+  .badge.free { background: rgba(74, 222, 128, .16); color: #86efac; }
+  .badge.busy { background: rgba(248, 113, 113, .18); color: #fca5a5; }
+  #chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+  #chips span { font-size: 12px; padding: 3px 9px; border-radius: 8px; background: rgba(255, 240, 220, .08); transition: background .4s, color .4s; }
+  #chips span.hit { background: rgba(242, 179, 102, .45); color: #fff; }
+
+  /* 右上：按钮 */
+  #tools { position: fixed; top: 20px; right: 20px; display: flex; gap: 8px; z-index: 3; }
+  .pill { border: 1px solid rgba(255, 240, 220, .14); background: rgba(30, 25, 20, .46); color: #f5efe6; font-size: 13px;
+    padding: 7px 14px; border-radius: 20px; cursor: pointer; backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); }
+  .pill:hover { background: rgba(60, 50, 40, .6); }
+
+  /* 右侧：对话记录与时间线 */
+  #panel { position: fixed; top: 68px; right: 20px; bottom: 20px; width: 360px; padding: 16px; overflow-y: auto;
+    transition: transform .35s ease, opacity .35s; display: flex; flex-direction: column; gap: 12px; }
+  #panel.hidden { transform: translateX(400px); opacity: 0; pointer-events: none; }
+  #panel h2 { margin: 0; font-size: 14px; font-weight: 600; }
+  #panel .empty { font-size: 13px; line-height: 1.7; }
+  .turn { padding: 12px; border-radius: 12px; background: rgba(255, 240, 220, .06); font-size: 13px; line-height: 1.6; }
+  .turn .u { color: rgba(245, 239, 230, .7); }
+  .turn .u::before { content: "你："; }
+  .turn .a { margin-top: 4px; }
+  .turn .a:empty { display: none; }
+  .turn .calls { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+  .turn .calls span { font-size: 11.5px; padding: 1px 8px; border-radius: 6px; background: rgba(242, 179, 102, .2); color: #f8cf9c; }
+  .turn .calls span.q { background: rgba(147, 197, 253, .16); color: #bfdbfe; }
+  .track { position: relative; height: 4px; margin: 14px 0 4px; border-radius: 2px; background: rgba(255, 240, 220, .1); }
+  .track .fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 2px; background: linear-gradient(90deg, #f2b366, #f7d9a8); }
+  .track i { position: absolute; top: -4px; width: 12px; height: 12px; margin-left: -6px; border-radius: 50%; border: 2px solid #17130f; }
+  .track i.tool { background: #f2b366; } .track i.speak { background: #86efac; }
+  .legend { display: flex; justify-content: space-between; font-size: 11px; }
+  .turn.error { background: rgba(220, 38, 38, .2); color: #fecaca; white-space: pre-wrap; }
+
+  /* 底部：字幕、语音球 */
+  #dock { position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%); display: flex; flex-direction: column;
+    align-items: center; gap: 14px; width: min(720px, calc(100vw - 40px)); }
+  #caption { text-align: center; min-height: 54px; display: flex; flex-direction: column; justify-content: flex-end; gap: 4px;
+    text-shadow: 0 1px 10px rgba(0, 0, 0, .7); }
+  #cap-user { font-size: 14px; color: rgba(245, 239, 230, .7); }
+  #cap-bot { font-size: 19px; line-height: 1.5; }
+  #controls { display: flex; align-items: center; gap: 18px; padding: 10px 14px 10px 10px; border-radius: 48px; }
+  #orb { width: 62px; height: 62px; border-radius: 50%; border: 0; cursor: pointer; position: relative; padding: 0;
+    background: radial-gradient(circle at 35% 30%, #fff8ec, #d9c9b3 55%, #8f8170); transition: background .4s, box-shadow .4s; }
+  #orb.listening { background: radial-gradient(circle at 35% 30%, #fff, #ffe2b8 50%, #e9a35a); box-shadow: 0 0 0 calc(4px + var(--lv, 0) * 22px) rgba(242, 179, 102, .22); }
+  #orb.speaking { background: radial-gradient(circle at 35% 30%, #f3fff6, #a7f0c0 50%, #3fae6b); box-shadow: 0 0 0 calc(4px + var(--lv, 0) * 26px) rgba(134, 239, 172, .22); }
+  #orb.thinking::after { content: ""; position: absolute; inset: -7px; border-radius: 50%; border: 3px solid transparent;
+    border-top-color: #f2b366; border-right-color: rgba(242, 179, 102, .4); animation: spin .9s linear infinite; }
+  #orb.connecting { animation: breathe 1.2s ease-in-out infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes breathe { 50% { opacity: .55; } }
+  #state { font-size: 14px; min-width: 150px; }
+  #state b { display: block; font-size: 15px; font-weight: 600; }
+  #state span { font-size: 12px; }
+  #hangup { width: 44px; height: 44px; border-radius: 50%; border: 0; cursor: pointer; background: #dc2626; color: #fff; font-size: 13px; display: none; }
+  #hangup:hover { background: #b91c1c; }
+  #lat { font-size: 12px; padding: 4px 10px; border-radius: 10px; background: rgba(134, 239, 172, .14); color: #bbf7d0; display: none; }
+
+  /* 跟随 3D 设备的浮动标签 */
+  .tag { position: fixed; left: 0; top: 0; pointer-events: none; font-size: 13px; padding: 5px 11px; border-radius: 10px;
+    white-space: nowrap; transform: translate(-50%, -100%); transition: opacity .4s; }
+  .tag.issue { background: rgba(220, 38, 38, .85); color: #fff; }
+  .tag.pop { background: rgba(30, 25, 20, .7); border: 1px solid rgba(255, 240, 220, .2); }
+  #fallback { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; font-size: 15px; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "/static/three/three.module.js", "three/OrbitControls": "/static/three/OrbitControls.js" } }
+</script>
+</head>
+<body>
+<div id="scene"></div>
+<div id="fallback">当前浏览器不支持 WebGL，无法显示 3D 会议室。</div>
+
+<section id="info" class="glass">
+  <h1>星河厅 <span id="badge" class="badge free">空闲</span></h1>
+  <div class="sub muted">虚拟会议室 · 用说话控制灯光、屏幕、空调和音量</div>
+  <div id="chips"></div>
+</section>
+
+<div id="tools">
+  <button class="pill" id="home">视角复位</button>
+  <button class="pill" id="toggle">对话记录</button>
+</div>
+
+<aside id="panel" class="glass hidden">
+  <h2>对话记录</h2>
+  <div class="empty muted" id="empty">还没有对话。每一轮会记下你说的话、调用的工具，以及从你说完到工具执行、再到开口各用了多少毫秒。</div>
+</aside>
+
+<div id="dock">
+  <div id="caption">
+    <div id="cap-user">可以试试：「把灯打开」「投个屏」「有点热」「声音小一点」「我们开会了，帮我签个到」</div>
+    <div id="cap-bot">说「挂了」「再见」就能结束通话，建议戴耳机</div>
+  </div>
+  <div id="controls" class="glass">
+    <button id="orb" title="开始通话"></button>
+    <div id="state"><b>点击圆球开始通话</b><span class="muted">需要麦克风权限</span></div>
+    <span id="lat"></span>
+    <button id="hangup" title="挂断">挂断</button>
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/OrbitControls";
+
+// ================= 3D 场景 =================
+// 坐标：房间 x∈[-5,5]、z∈[-4,4]，单位约等于米；前墙和天花板不画，像剖开的模型
+const host = document.getElementById("scene");
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+} catch {
+  document.getElementById("fallback").style.display = "flex";
+  throw new Error("WebGL 不可用");
+}
+// 照顾老机器：分辨率封顶 1.5 倍，卡的时候再降到 1 倍；家具不动，阴影只在需要时重算
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.autoUpdate = false;
+renderer.shadowMap.needsUpdate = true;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+host.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x17130f);
+scene.fog = new THREE.Fog(0x17130f, 16, 30);
+
+const camera = new THREE.PerspectiveCamera(42, innerWidth / innerHeight, 0.1, 60);
+const HOME = { pos: new THREE.Vector3(2.4, 4.3, 8.7), target: new THREE.Vector3(0.4, 1.0, -0.4) };
+camera.position.copy(HOME.pos);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.copy(HOME.target);
+controls.enableDamping = true;
+controls.minDistance = 2.5; controls.maxDistance = 14;
+controls.minPolarAngle = 0.35; controls.maxPolarAngle = 1.45;
+controls.minAzimuthAngle = -0.9; controls.maxAzimuthAngle = 0.9;
+controls.enablePan = false;
+
+const mat = (color, rough = 0.8, metal = 0, extra = {}) => new THREE.MeshStandardMaterial({ color, roughness: rough, metalness: metal, ...extra });
+function box(w, h, d, material, x, y, z, parent = scene) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), material);
+  m.position.set(x, y, z); m.castShadow = m.receiveShadow = true;
+  parent.add(m); return m;
+}
+function canvasTexture(w, h) {
+  const c = document.createElement("canvas"); c.width = w; c.height = h;
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4;
+  return { c, g: c.getContext("2d"), t };
+}
+
+// —— 房间壳：地毯、三面墙 ——
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(10, 8), mat(0x7d746a, 1));
+floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true; scene.add(floor);
+const wallMat = mat(0xe8e0d3, 0.95);
+box(10, 3.2, 0.12, wallMat, 0, 1.6, -4.06);            // 后墙
+box(0.12, 3.2, 8, wallMat, 5.06, 1.6, 0);             // 右墙
+box(0.12, 0.9, 8, wallMat, -5.06, 0.45, 0);           // 左墙：窗台下
+box(0.12, 0.5, 8, wallMat, -5.06, 2.95, 0);           // 左墙：窗上
+box(0.12, 1.8, 0.9, wallMat, -5.06, 1.8, -3.55);      // 左墙：窗两侧
+box(0.12, 1.8, 0.9, wallMat, -5.06, 1.8, 3.55);
+const skirt = mat(0x4a3b2f, 0.6);
+box(10, 0.1, 0.03, skirt, 0, 0.05, -3.99); box(0.03, 0.1, 8, skirt, 4.99, 0.05, 0);
+
+// 电视背后的木格栅
+const slatMat = mat(0x8a5a3b, 0.55);
+for (let i = 0; i < 30; i++) box(0.07, 3.2, 0.06, slatMat, -2.32 + i * 0.16, 1.6, -3.97);
+
+// —— 窗外黄昏 ——
+const sky = canvasTexture(1024, 512);
+{
+  const { g } = sky;
+  const grad = g.createLinearGradient(0, 0, 0, 512);
+  grad.addColorStop(0, "#33405e"); grad.addColorStop(0.45, "#9b7a8a"); grad.addColorStop(0.75, "#f0a66e"); grad.addColorStop(1, "#f7c98f");
+  g.fillStyle = grad; g.fillRect(0, 0, 1024, 512);
+  let x = 0, seed = 7;
+  const rnd = () => ((seed = (seed * 9301 + 49297) % 233280) / 233280);
+  while (x < 1024) {  // 远处楼群剪影和亮着的窗
+    const w = 40 + rnd() * 70, h = 120 + rnd() * 220;
+    g.fillStyle = `rgb(${40 + rnd() * 20},${38 + rnd() * 15},${52 + rnd() * 20})`; g.fillRect(x, 512 - h, w, h);
+    g.fillStyle = "rgba(255,214,150,.75)";
+    for (let wy = 512 - h + 12; wy < 500; wy += 18) for (let wx = x + 6; wx < x + w - 8; wx += 12) if (rnd() < 0.22) g.fillRect(wx, wy, 5, 8);
+    x += w + 4;
+  }
+}
+const glass = new THREE.Mesh(new THREE.PlaneGeometry(6.2, 1.8), new THREE.MeshBasicMaterial({ map: sky.t }));
+glass.position.set(-5.1, 1.8, 0); glass.rotation.y = Math.PI / 2; scene.add(glass);
+const frameMat = mat(0x2b2a29, 0.4, 0.6);
+for (let i = 0; i <= 4; i++) box(0.08, 1.8, 0.06, frameMat, -5.02, 1.8, -3.1 + i * 1.55);
+box(0.08, 0.06, 6.2, frameMat, -5.02, 0.9, 0); box(0.08, 0.06, 6.2, frameMat, -5.02, 2.7, 0);
+box(0.3, 0.04, 6.3, mat(0xd8cfc2, 0.7), -4.9, 0.9, 0);  // 窗台
+
+// —— 会议桌与椅子 ——
+const wood = mat(0x6b4a32, 0.45);
+{
+  const shape = new THREE.Shape(), w = 1.05, d = 2.4, r = 0.5;
+  shape.moveTo(-w + r, -d); shape.lineTo(w - r, -d); shape.quadraticCurveTo(w, -d, w, -d + r); shape.lineTo(w, d - r);
+  shape.quadraticCurveTo(w, d, w - r, d); shape.lineTo(-w + r, d); shape.quadraticCurveTo(-w, d, -w, d - r);
+  shape.lineTo(-w, -d + r); shape.quadraticCurveTo(-w, -d, -w + r, -d);
+  const top = new THREE.Mesh(new THREE.ExtrudeGeometry(shape, { depth: 0.06, bevelEnabled: true, bevelThickness: 0.015, bevelSize: 0.015, bevelSegments: 2 }), wood);
+  top.rotation.x = -Math.PI / 2; top.position.set(0, 0.74, 0.2); top.castShadow = top.receiveShadow = true; scene.add(top);
+  box(0.5, 0.72, 1.2, mat(0x3a2c22, 0.6), 0, 0.36, -1.0); box(0.5, 0.72, 1.2, mat(0x3a2c22, 0.6), 0, 0.36, 1.4);
+}
+const fabric = mat(0x34383d, 0.95), chrome = mat(0xb8bcc2, 0.25, 0.9);
+function chair(x, z, face) {
+  const g = new THREE.Group(); g.position.set(x, 0, z); g.rotation.y = face; scene.add(g);
+  box(0.52, 0.08, 0.5, fabric, 0, 0.47, 0, g);
+  box(0.5, 0.55, 0.07, fabric, 0, 0.8, 0.24, g).rotation.x = -0.12;
+  const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.42), chrome); stem.position.y = 0.23; g.add(stem);
+  const base = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.26, 0.03, 20), chrome); base.position.y = 0.02; base.receiveShadow = true; g.add(base);
+}
+for (const z of [-1.5, -0.4, 0.7, 1.8]) { chair(-1.45, z + 0.2, -Math.PI / 2); chair(1.45, z + 0.2, Math.PI / 2); }
+chair(0, 3.1, 0);
+
+// 桌上的笔记本和水杯，增加生活感
+{
+  const lap = new THREE.Group(); lap.position.set(0.45, 0.82, 1.3); lap.rotation.y = -0.3; scene.add(lap);
+  box(0.42, 0.02, 0.3, mat(0xa9adb3, 0.35, 0.7), 0, 0, 0, lap);
+  const lid = box(0.42, 0.28, 0.015, mat(0xa9adb3, 0.35, 0.7), 0, 0.14, -0.15, lap); lid.rotation.x = -0.25;
+  for (const [x, z] of [[-0.5, -0.8], [0.55, 0.1], [-0.4, 2.0]]) {
+    const cup = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.038, 0.11, 16), mat(0xf4f1ea, 0.3));
+    cup.position.set(x, 0.87, z); cup.castShadow = true; scene.add(cup);
+  }
+}
+
+// 角落绿植
+{
+  const pot = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.22, 0.55, 20), mat(0xcfc6b8, 0.8));
+  pot.position.set(-4.35, 0.27, -3.4); pot.castShadow = true; scene.add(pot);
+  const leaf = mat(0x47613c, 0.8);
+  for (let i = 0; i < 9; i++) {
+    const s = new THREE.Mesh(new THREE.IcosahedronGeometry(0.22 + (i % 3) * 0.05, 0), leaf);
+    s.position.set(-4.35 + Math.sin(i * 2.1) * 0.22, 0.8 + i * 0.13, -3.4 + Math.cos(i * 2.1) * 0.22);
+    s.castShadow = true; scene.add(s);
+  }
+}
+
+// —— 电视、矮柜、主机、音箱条 ——
+box(3.6, 0.55, 0.45, mat(0x3a2c22, 0.55), 0, 0.28, -3.76);           // 矮柜
+const hostBox = box(0.36, 0.08, 0.26, mat(0x1d1f22, 0.4, 0.3), 1.2, 0.6, -3.75);  // 会议主机
+const hostLed = box(0.03, 0.012, 0.005, new THREE.MeshBasicMaterial({ color: 0x4ade80 }), 1.08, 0.6, -3.617);
+box(3.12, 1.8, 0.07, mat(0x0d0e10, 0.3, 0.4), 0, 1.85, -3.92);       // 电视边框
+const tvTex = canvasTexture(1024, 576);
+const screenMat = new THREE.MeshBasicMaterial({ color: 0x08090b });
+const screen = new THREE.Mesh(new THREE.PlaneGeometry(3.0, 1.69), screenMat);
+screen.position.set(0, 1.85, -3.88); scene.add(screen);
+const tvGlow = new THREE.PointLight(0x9fbfff, 0, 6, 2); tvGlow.position.set(0, 1.8, -3.2); scene.add(tvGlow);
+
+const soundbar = box(1.6, 0.09, 0.1, mat(0x24262a, 0.6), 0, 0.86, -3.88);
+const leds = [];
+for (let i = 0; i < 10; i++) {
+  const led = new THREE.Mesh(new THREE.PlaneGeometry(0.045, 0.018), new THREE.MeshBasicMaterial({ color: 0x3a3d42 }));
+  led.position.set(-0.27 + i * 0.06, 0.86, -3.828); scene.add(led); leds.push(led);
+}
+
+// —— 空调（右墙高处）——
+const acGroup = new THREE.Group(); acGroup.position.set(4.86, 2.55, -1.7); scene.add(acGroup);
+box(0.26, 0.32, 1.05, mat(0xf3f2ee, 0.5), 0, 0, 0, acGroup);
+box(0.02, 0.05, 0.95, mat(0x2e3033, 0.6), -0.13, -0.12, 0, acGroup);  // 出风口
+const acTex = canvasTexture(256, 128);
+const acDisplay = new THREE.Mesh(new THREE.PlaneGeometry(0.26, 0.13), new THREE.MeshBasicMaterial({ map: acTex.t }));
+acDisplay.position.set(-0.132, 0.05, 0.28); acDisplay.rotation.y = -Math.PI / 2; acGroup.add(acDisplay);
+
+// —— 门与门牌（右墙靠前）——
+box(0.06, 2.2, 1.0, mat(0x7a5236, 0.5), 4.99, 1.1, 2.6);
+box(0.08, 2.3, 0.06, frameMat, 4.98, 1.15, 2.07); box(0.08, 2.3, 0.06, frameMat, 4.98, 1.15, 3.13); box(0.08, 0.06, 1.12, frameMat, 4.98, 2.28, 2.6);
+const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.015, 0.16), chrome);
+handle.rotation.x = Math.PI / 2; handle.position.set(4.93, 1.05, 2.25); scene.add(handle);
+const signTex = canvasTexture(320, 200);
+const sign = new THREE.Mesh(new THREE.PlaneGeometry(0.4, 0.25), new THREE.MeshBasicMaterial({ map: signTex.t }));
+sign.position.set(4.99, 1.5, 1.65); sign.rotation.y = -Math.PI / 2; scene.add(sign);
+box(0.02, 0.29, 0.44, mat(0x1d1f22, 0.4), 5.0, 1.5, 1.65);
+
+// —— 吊灯（两圈细环形灯，挂在桌子正上方，尽量不挡视线）——
+const LAMPS = [-0.8, 1.2];
+const lampFace = new THREE.MeshStandardMaterial({ color: 0x3a3836, roughness: 0.4, metalness: 0.5, emissive: 0xffe2b0, emissiveIntensity: 0 });
+for (const z of LAMPS) {
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.6, 0.022, 12, 64), lampFace);
+  ring.rotation.x = Math.PI / 2; ring.position.set(0, 2.6, z); scene.add(ring);
+  for (const dx of [-0.6, 0.6]) {
+    const wire = new THREE.Mesh(new THREE.CylinderGeometry(0.003, 0.003, 0.6), mat(0x111111)); wire.position.set(dx, 2.9, z); scene.add(wire);
+  }
+}
+
+// —— 灯光 ——
+const hemi = new THREE.HemisphereLight(0xc9d4ff, 0x3a2e24, 0.5); scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xffb27a, 1.6);  // 窗外夕阳，从左侧斜射进来
+sun.position.set(-12, 5, 2); sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024); Object.assign(sun.shadow.camera, { left: -7, right: 7, top: 6, bottom: -4 });
+scene.add(sun);
+const lampSpot = new THREE.SpotLight(0xffe3b8, 0, 9, 1.15, 0.6, 1.4);
+lampSpot.position.set(0, 2.55, 0.2); lampSpot.target.position.set(0, 0, 0.2); lampSpot.castShadow = true;
+lampSpot.shadow.mapSize.set(1024, 1024); lampSpot.shadow.bias = -0.0005;
+scene.add(lampSpot, lampSpot.target);
+const lampFill = LAMPS.map((z) => { const l = new THREE.PointLight(0xffe0b0, 0, 14, 1.4); l.position.set(0, 2.45, z); scene.add(l); return l; });
+
+// —— 空调吹风粒子 ——
+const AIR = 520;
+const airPos = new Float32Array(AIR * 3), airVel = new Float32Array(AIR * 3), airLife = new Float32Array(AIR), airAlpha = new Float32Array(AIR);
+const airGeo = new THREE.BufferGeometry();
+airGeo.setAttribute("position", new THREE.BufferAttribute(airPos, 3));
+airGeo.setAttribute("alpha", new THREE.BufferAttribute(airAlpha, 1));
+const airMat = new THREE.ShaderMaterial({
+  uniforms: { color: { value: new THREE.Color(0x7cc8ff) } },
+  vertexShader: `attribute float alpha; varying float vA;
+    void main() { vA = alpha; vec4 mv = modelViewMatrix * vec4(position, 1.0); gl_PointSize = 130.0 / -mv.z; gl_Position = projectionMatrix * mv; }`,
+  fragmentShader: `uniform vec3 color; varying float vA;
+    void main() { float d = length(gl_PointCoord - 0.5); if (d > 0.5) discard; gl_FragColor = vec4(color, vA * (1.0 - d * 2.0)); }`,
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+});
+scene.add(new THREE.Points(airGeo, airMat));
+airLife.fill(-1);
+
+// —— 音箱声波 ——
+const waves = [];
+function emitWaves(level) {
+  const n = level === 0 ? 0 : 1 + Math.round(level / 34);
+  for (let i = 0; i < n; i++) {
+    const ring = new THREE.Mesh(new THREE.RingGeometry(0.3, 0.34, 48),
+      new THREE.MeshBasicMaterial({ color: 0xf7d9a8, transparent: true, opacity: 0, side: THREE.DoubleSide, depthWrite: false }));
+    ring.position.set(0, 0.86, -3.7); scene.add(ring);
+    waves.push({ ring, t: -i * 0.28, max: 0.8 + level / 40 });
+  }
+}
+
+// ================= 设备画面（用 canvas 现场绘制）=================
+const MODE = { cool: "制冷", heat: "制热", fan: "送风", auto: "自动" };
+const FAN = { auto: "自动风", low: "低风", medium: "中风", high: "高风" };
+const ISSUE = { device: "设备故障", screen: "投屏/显示", network: "网络", other: "其他" };
+const AIR_COLOR = { cool: 0x6fc3ff, heat: 0xff8a4c, fan: 0xeef3f8, auto: 0x9fe8c8 };
+
+function drawRooms() {
+  const { g } = tvTex, now = new Date();
+  const grad = g.createLinearGradient(0, 0, 1024, 576);
+  grad.addColorStop(0, "#14233d"); grad.addColorStop(1, "#24476b");
+  g.fillStyle = grad; g.fillRect(0, 0, 1024, 576);
+  g.fillStyle = "rgba(255,255,255,.06)"; g.beginPath(); g.arc(860, 120, 260, 0, Math.PI * 2); g.fill();
+  g.fillStyle = "#fff"; g.font = "600 34px -apple-system, PingFang SC, sans-serif"; g.fillText("星河厅", 60, 80);
+  g.font = "300 150px -apple-system, sans-serif";
+  g.fillText(now.toTimeString().slice(0, 5), 60, 290);
+  g.font = "26px -apple-system, PingFang SC, sans-serif"; g.fillStyle = "rgba(255,255,255,.7)";
+  g.fillText(`${now.getMonth() + 1}月${now.getDate()}日  星期${"日一二三四五六"[now.getDay()]}`, 66, 340);
+  g.fillStyle = "rgba(255,255,255,.12)"; g.fillRect(60, 420, 904, 96);
+  g.fillStyle = "#fff"; g.font = "28px -apple-system, PingFang SC, sans-serif";
+  g.fillText("无线投屏：在电脑上选择「星河厅」即可共享屏幕", 96, 478);
+  g.fillStyle = "rgba(255,255,255,.5)"; g.font = "20px -apple-system, sans-serif"; g.fillText("Rooms", 900, 60);
+}
+function drawHdmi() {
+  const { g } = tvTex;
+  g.fillStyle = "#f7f7f5"; g.fillRect(0, 0, 1024, 576);
+  g.fillStyle = "#1f2937"; g.font = "600 40px -apple-system, PingFang SC, sans-serif"; g.fillText("Q4 项目进度回顾", 64, 92);
+  g.fillStyle = "#9ca3af"; g.font = "22px -apple-system, PingFang SC, sans-serif"; g.fillText("各模块完成率", 66, 132);
+  const bars = [[0.82, "#e08a3c"], [0.64, "#3b82f6"], [0.91, "#10b981"], [0.47, "#a855f7"], [0.73, "#f43f5e"]];
+  bars.forEach(([v, c], i) => {
+    g.fillStyle = "#e5e7eb"; g.fillRect(120 + i * 160, 170, 90, 320);
+    g.fillStyle = c; g.fillRect(120 + i * 160, 170 + 320 * (1 - v), 90, 320 * v);
+    g.fillStyle = "#374151"; g.font = "22px -apple-system, sans-serif"; g.fillText(Math.round(v * 100) + "%", 132 + i * 160, 525);
+  });
+  g.fillStyle = "#111827"; g.fillRect(888, 24, 112, 36);
+  g.fillStyle = "#fff"; g.font = "20px -apple-system, sans-serif"; g.fillText("HDMI 1", 906, 49);
+}
+function drawAc(ac) {
+  const { g } = acTex;
+  g.fillStyle = "#0e1013"; g.fillRect(0, 0, 256, 128);
+  if (ac.on) {
+    const color = { cool: "#7cc8ff", heat: "#ff9a5c", fan: "#e5edf5", auto: "#9fe8c8" }[ac.mode];
+    g.fillStyle = color; g.font = "600 72px -apple-system, sans-serif"; g.fillText(ac.temperature + "°", 18, 86);
+    g.font = "24px -apple-system, PingFang SC, sans-serif"; g.fillText(MODE[ac.mode], 160, 52); g.fillText(FAN[ac.fan_speed], 150, 92);
+  }
+  acTex.t.needsUpdate = true;
+}
+function drawSign(busy) {
+  const { g } = signTex;
+  g.fillStyle = "#16181b"; g.fillRect(0, 0, 320, 200);
+  g.fillStyle = busy ? "#ef4444" : "#22c55e"; g.fillRect(0, 0, 14, 200);
+  g.fillStyle = "#fff"; g.font = "600 40px -apple-system, PingFang SC, sans-serif"; g.fillText("星河厅", 40, 72);
+  g.fillStyle = busy ? "#fca5a5" : "#86efac"; g.font = "34px -apple-system, PingFang SC, sans-serif";
+  g.fillText(busy ? "会议中" : "空闲", 40, 140);
+  signTex.t.needsUpdate = true;
+}
+
+// ================= 状态 → 画面 =================
+let state = null;
+const anim = { light: 0, lightTo: 0, tv: 0, tvTo: 0, tvDip: 0 };
+let tvSource = "rooms";
+
+function paintTv() {
+  (tvSource === "hdmi" ? drawHdmi : drawRooms)();
+  tvTex.t.needsUpdate = true;
+  dirty = true;
+}
+setInterval(() => { if (state?.tv.on && tvSource === "rooms") paintTv(); }, 20000);
+
+const FOCUS = {  // 设备变化时镜头推过去的位置
+  light_on: { pos: [2.6, 5.6, 7.4], target: [0, 0.9, 0] },
+  tv: { pos: [0.4, 2.0, 1.6], target: [0, 1.75, -3.9] },
+  ac: { pos: [1.2, 2.2, 0.9], target: [4.8, 2.35, -1.7] },
+  volume: { pos: [0.2, 1.5, 0.4], target: [0, 1.0, -3.9] },
+  checked_in: { pos: [1.4, 1.7, 3.6], target: [4.95, 1.45, 1.65] },
+  issues: { pos: [1.6, 2.2, 1.2], target: [0.6, 1.0, -3.8] },
+};
+const ISSUE_ANCHOR = { screen: [0, 2.95, -3.9], device: [1.2, 0.75, -3.75], network: [1.2, 0.75, -3.75], other: [0, 1.0, 0.2] };
+
+function applyState(s) {
+  const prev = state; state = s;
+  const changed = (k) => !prev || JSON.stringify(prev[k]) !== JSON.stringify(s[k]);
+  anim.lightTo = s.light_on ? 1 : 0;
+  if (!prev || s.tv.on !== prev.tv.on || s.tv.source !== prev.tv.source) {
+    if (prev && prev.tv.on && s.tv.on) { anim.tvDip = 1; setTimeout(() => { tvSource = s.tv.source; paintTv(); }, 180); }
+    else { tvSource = s.tv.source; paintTv(); }
+    anim.tvTo = s.tv.on ? 1 : 0;
+  }
+  drawAc(s.ac);
+  airMat.uniforms.color.value.set(AIR_COLOR[s.ac.mode]);
+  leds.forEach((led, i) => led.material.color.set(i < Math.round(s.volume / 10) ? 0xf7d9a8 : 0x3a3d42));
+  drawSign(s.checked_in);
+  const badge = document.getElementById("badge");
+  badge.className = "badge " + (s.checked_in ? "busy" : "free"); badge.textContent = s.checked_in ? "会议中" : "空闲";
+  hostLed.material.color.set(s.issues.length ? 0xef4444 : 0x4ade80);
+  renderChips(s, prev ? Object.keys(FOCUS).filter(changed) : []);
+  dirty = true;  // 空调屏、门牌、指示灯这类没有动画的变化也要重画一次
+  if (!prev) return;
+  if (changed("volume")) { emitWaves(s.volume); popTag([0, 1.15, -3.85], `音量 ${s.volume}`); }
+  if (s.issues.length < prev.issues.length) clearIssues();  // 重新拨通，会议室回到初始状态
+  if (changed("issues")) s.issues.slice(prev.issues.length).forEach((c) => addIssue(c));
+  for (const key of Object.keys(FOCUS)) if (changed(key)) focusOn(key);
+}
+
+function renderChips(s, hits) {
+  const items = [
+    ["light_on", `灯 ${s.light_on ? "开" : "关"}`],
+    ["tv", `电视 ${s.tv.on ? (s.tv.source === "hdmi" ? "HDMI" : "Rooms") : "关"}`],
+    ["ac", s.ac.on ? `空调 ${s.ac.temperature}℃ ${MODE[s.ac.mode]} ${FAN[s.ac.fan_speed]}` : "空调 关"],
+    ["volume", `音量 ${s.volume}`],
+    ["issues", `报修 ${s.issues.length}`],
+  ];
+  const box = document.getElementById("chips");
+  box.innerHTML = items.map(([k, t]) => `<span class="${hits.includes(k) ? "hit" : ""}">${t}</span>`).join("");
+  if (hits.length) setTimeout(() => box.querySelectorAll(".hit").forEach((el) => el.classList.remove("hit")), 1800);
+}
+
+// —— 跟随 3D 位置的浮动标签 ——
+const tags = [];
+function makeTag(cls, text, at) {
+  const el = document.createElement("div"); el.className = "tag " + cls; el.textContent = text;
+  document.body.appendChild(el);
+  const tag = { el, at: new THREE.Vector3(...at) }; tags.push(tag); return tag;
+}
+function popTag(at, text) {
+  const tag = makeTag("pop", text, at);
+  setTimeout(() => { tag.el.style.opacity = 0; }, 2200);
+  setTimeout(() => { tag.el.remove(); tags.splice(tags.indexOf(tag), 1); }, 2700);
+}
+function addIssue(category) {
+  const at = [...ISSUE_ANCHOR[category]];
+  at[1] += tags.filter((t) => t.el.classList.contains("issue")).length * 0.28;
+  makeTag("issue", `🔧 已报修 · ${ISSUE[category] || category}`, at);
+}
+function clearIssues() {
+  for (const tag of tags.filter((t) => t.el.classList.contains("issue"))) { tag.el.remove(); tags.splice(tags.indexOf(tag), 1); }
+}
+const tmp = new THREE.Vector3();
+function placeTags() {
+  for (const tag of tags) {
+    tmp.copy(tag.at).project(camera);
+    const hidden = tmp.z > 1;
+    tag.el.style.display = hidden ? "none" : "";
+    tag.el.style.left = ((tmp.x + 1) / 2) * innerWidth + "px";
+    tag.el.style.top = ((1 - tmp.y) / 2) * innerHeight + "px";
+  }
+}
+
+// —— 镜头：设备变化时依次推过去，停一会再回到全景；用户拖动时让位 ——
+const cam = { queue: [], from: null, to: null, t: 1, hold: 0, user: false };
+function focusOn(key) {
+  if (cam.user) return;
+  cam.queue = cam.queue.filter((k) => k !== key); cam.queue.push(key);
+  if (cam.t >= 1 && cam.hold <= 0) nextShot();
+}
+function nextShot() {
+  const key = cam.queue.shift();
+  const shot = key ? { pos: new THREE.Vector3(...FOCUS[key].pos), target: new THREE.Vector3(...FOCUS[key].target) } : HOME;
+  cam.from = { pos: camera.position.clone(), target: controls.target.clone() };
+  cam.to = shot; cam.t = 0; cam.hold = key ? 2.0 : 0; cam.home = !key;
+}
+function goHome() { cam.queue = []; cam.user = false; cam.from = { pos: camera.position.clone(), target: controls.target.clone() }; cam.to = HOME; cam.t = 0; cam.hold = 0; cam.home = true; }
+controls.addEventListener("start", () => { cam.user = true; cam.t = 1; cam.hold = 0; cam.queue = []; });
+document.getElementById("home").onclick = goHome;
+
+// ================= 动画循环 =================
+// 按需渲染：画面没变化就不画，看着静止的房间时几乎不占 CPU/显卡
+const clock = new THREE.Clock();
+const ease = (x) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
+let airCursor = 0, airDebt = 0, airAlive = 0, frame = 0, dirty = true, slow = 0;
+const invalidate = () => { dirty = true; };
+controls.addEventListener("change", invalidate);
+
+function tick() {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  frame++;
+  const busy = dirty || Math.abs(anim.lightTo - anim.light) > 0.002 || Math.abs(anim.tvTo - anim.tv) > 0.002
+    || anim.tvDip > 0 || waves.length > 0 || cam.t < 1;
+  if (Math.abs(anim.lightTo - anim.light) > 0.002) renderer.shadowMap.needsUpdate = true;  // 开关灯的过渡期间重算阴影
+  // 灯光渐变
+  anim.light += (anim.lightTo - anim.light) * Math.min(1, dt * 5);
+  const L = anim.light;
+  lampSpot.intensity = 26 * L; lampFill.forEach((l) => (l.intensity = 16 * L));
+  lampFace.emissiveIntensity = 3 * L;
+  hemi.intensity = 0.45 + 0.9 * L; sun.intensity = 1.6 - 0.6 * L;
+  // 电视：开关渐变，切信号源时先暗一下
+  anim.tv += (anim.tvTo - anim.tv) * Math.min(1, dt * 6);
+  anim.tvDip = Math.max(0, anim.tvDip - dt * 3);
+  const b = anim.tv * (1 - 0.85 * Math.sin(Math.PI * anim.tvDip));
+  const map = anim.tv > 0.01 ? tvTex.t : null;
+  if (screenMat.map !== map) { screenMat.map = map; screenMat.needsUpdate = true; }
+  if (map) screenMat.color.setScalar(Math.max(b, 0.02)); else screenMat.color.set(0x08090b);
+  tvGlow.intensity = 2.5 * b;
+  // 空调出风
+  const ac = state?.ac;
+  if (ac?.on) {
+    const rate = { low: 70, medium: 120, high: 190, auto: 110 }[ac.fan_speed];
+    airDebt += rate * dt;
+    while (airDebt >= 1) {
+      airDebt -= 1;
+      const i = airCursor = (airCursor + 1) % AIR, speed = { low: 0.8, medium: 1.2, high: 1.7, auto: 1.1 }[ac.fan_speed];
+      airPos.set([4.7, 2.42, -1.7 + (Math.random() - 0.5) * 0.9], i * 3);
+      airVel.set([-speed * (0.8 + Math.random() * 0.4), -speed * (0.25 + Math.random() * 0.25), (Math.random() - 0.5) * 0.3], i * 3);
+      airLife[i] = 2.4;
+    }
+  }
+  airAlive = 0;
+  for (let i = 0; i < AIR; i++) {
+    if (airLife[i] <= 0) { airAlpha[i] = 0; continue; }
+    airAlive++;
+    airLife[i] -= dt;
+    for (let k = 0; k < 3; k++) airPos[i * 3 + k] += airVel[i * 3 + k] * dt;
+    airVel[i * 3] *= 1 - 0.5 * dt;  // 越吹越慢
+    airAlpha[i] = Math.min(1, airLife[i] / 2.4) * 0.5;
+  }
+  airGeo.attributes.position.needsUpdate = airGeo.attributes.alpha.needsUpdate = true;
+  // 声波
+  for (let i = waves.length - 1; i >= 0; i--) {
+    const w = waves[i]; w.t += dt;
+    if (w.t < 0) continue;
+    const p = w.t / 1.4;
+    w.ring.scale.setScalar(1 + p * w.max * 4); w.ring.position.z = -3.7 + p * 1.2;
+    w.ring.material.opacity = 0.7 * (1 - p);
+    if (p >= 1) { scene.remove(w.ring); w.ring.geometry.dispose(); w.ring.material.dispose(); waves.splice(i, 1); }
+  }
+  // 镜头
+  if (cam.t < 1) {
+    cam.t = Math.min(1, cam.t + dt / 1.4);
+    const e = ease(cam.t);
+    camera.position.lerpVectors(cam.from.pos, cam.to.pos, e);
+    controls.target.lerpVectors(cam.from.target, cam.to.target, e);
+  } else if (cam.hold > 0) {
+    cam.hold -= dt;
+    if (cam.hold <= 0) nextShot();
+  }
+  controls.update();
+  // 有动画时每帧画；只剩空调出风时隔帧画（30 帧足够看）
+  if (busy || (airAlive > 0 && frame % 2 === 0)) {
+    renderer.render(scene, camera);
+    placeTags();
+    dirty = false;
+    // 连续渲染时帧间隔长期超过 28ms（不到 35 帧），说明机器吃力，把分辨率降到 1 倍
+    slow = busy && dt > 0.028 ? slow + 1 : Math.max(0, slow - 1);
+    if (slow > 45 && renderer.getPixelRatio() > 1) { renderer.setPixelRatio(1); renderer.setSize(innerWidth, innerHeight); }
+  }
+  updateOrb();
+  requestAnimationFrame(tick);
+}
+
+addEventListener("resize", () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  invalidate();
+});
+applyState({ light_on: false, tv: { on: true, source: "rooms" }, ac: { on: false, temperature: 24, mode: "auto", fan_speed: "auto" },
+  volume: 50, checked_in: false, issues: [] });
+requestAnimationFrame(tick);
+
+// ================= 通话：对话记录、语音球 =================
+const panel = document.getElementById("panel"), toggle = document.getElementById("toggle");
+toggle.onclick = () => { panel.classList.toggle("hidden"); toggle.textContent = panel.classList.contains("hidden") ? "对话记录" : "收起记录"; };
+const capUser = document.getElementById("cap-user"), capBot = document.getElementById("cap-bot");
+const orb = document.getElementById("orb"), stateEl = document.getElementById("state"), hangBtn = document.getElementById("hangup"), lat = document.getElementById("lat");
+
+const TOOL_TEXT = {
+  set_light: (a) => (a.on ? "开灯" : "关灯"),
+  set_tv_power: (a) => (a.on ? "打开电视" : "关闭电视"),
+  set_screen_source: (a) => (a.source === "hdmi" ? "切到 HDMI" : "切到 Rooms"),
+  get_ac_state: () => "查空调状态",
+  set_ac_power: (a) => (a.on ? "打开空调" : "关闭空调"),
+  set_ac_temperature: (a) => `空调 ${a.temperature}℃`,
+  set_ac_mode: (a) => `空调${MODE[a.mode] || a.mode}`,
+  set_ac_fan_speed: (a) => FAN[a.speed] || a.speed,
+  check_in: () => "签到", check_out: () => "签出",
+  set_volume: (a) => `音量 ${a.level}`,
+  get_room_status: () => "查会议室状态",
+  report_issue: (a) => `报修：${ISSUE[a.category] || a.category}`,
+  end_call: () => "挂断",
+};
+const toolText = (m) => (TOOL_TEXT[m.name] ? TOOL_TEXT[m.name](m.args || {}) : m.name) + (m.result?.ok === false ? "（失败）" : "");
+
+let turn = null;  // 当前这一轮：{ el, user, bot, calls, marks: [{kind, ms}], speakMs }
+function newTurn() {
+  document.getElementById("empty")?.remove();
+  const el = document.createElement("div"); el.className = "turn";
+  el.innerHTML = `<div class="u">…</div><div class="a"></div><div class="calls"></div>`;
+  panel.appendChild(el); panel.scrollTop = panel.scrollHeight;
+  turn = { el, marks: [], speakMs: null };
+  capUser.textContent = ""; capBot.textContent = "";
+  return turn;
+}
+function drawTrack(t) {
+  if (t.speakMs == null && !t.marks.length) return;
+  const total = Math.max(t.speakMs ?? 0, ...t.marks.map((m) => m.ms)) || 1;
+  const dots = t.marks.map((m) => `<i class="tool" style="left:${(m.ms / total) * 100}%" title="${m.text} ${m.ms}ms"></i>`).join("");
+  const speak = t.speakMs != null ? `<i class="speak" style="left:100%" title="开口 ${t.speakMs}ms"></i>` : "";
+  const toolPart = t.marks.length ? `调用工具 ${t.marks[0].ms}ms` : "没有调用工具";
+  let el = t.el.querySelector(".tl");
+  if (!el) { el = document.createElement("div"); el.className = "tl"; t.el.appendChild(el); }
+  el.innerHTML = `<div class="track"><div class="fill" style="width:${t.speakMs != null ? 100 : 0}%"></div>${dots}${speak}</div>
+    <div class="legend muted"><span>说完</span><span>${toolPart}</span><span>${t.speakMs != null ? "开口 " + t.speakMs + "ms" : "…"}</span></div>`;
+}
+function addError(text) {
+  document.getElementById("empty")?.remove();
+  const el = document.createElement("div"); el.className = "turn error"; el.textContent = text;
+  panel.appendChild(el); panel.scrollTop = panel.scrollHeight;
+}
+
+// —— 播放回复语音（24kHz PCM），经过分析器以便语音球跟着声音跳动 ——
+let ctx, stream, ws, analyser, nextTime = 0, playing = [], micLevel = 0, phase = "idle", thinking = false;
+function play(buf) {
+  const pcm = new Int16Array(buf);
+  const audio = ctx.createBuffer(1, pcm.length, 24000);
+  const ch = audio.getChannelData(0);
+  for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
+  const src = ctx.createBufferSource();
+  src.buffer = audio; src.connect(analyser);
+  nextTime = Math.max(nextTime, ctx.currentTime + 0.05);
+  src.start(nextTime); nextTime += audio.duration;
+  playing.push(src); src.onended = () => { playing = playing.filter((x) => x !== src); };
+}
+function stopPlayback() { playing.forEach((s) => s.stop()); playing = []; nextTime = 0; }
+
+const LABEL = {
+  idle: ["点击圆球开始通话", "需要麦克风权限"],
+  connecting: ["正在连接…", "第一次打开要允许麦克风"],
+  listening: ["在听", "直接说话就行"],
+  thinking: ["思考中", "模型在理解、调用工具"],
+  speaking: ["正在回答", "说话可以随时打断"],
+};
+const levelBuf = new Uint8Array(256);
+function updateOrb() {
+  let next = phase, lv = 0;
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    if (playing.length) {
+      next = "speaking";
+      analyser.getByteTimeDomainData(levelBuf);
+      let sum = 0; for (const v of levelBuf) sum += ((v - 128) / 128) ** 2;
+      lv = Math.min(1, Math.sqrt(sum / levelBuf.length) * 5);
+    } else if (thinking) next = "thinking";
+    else { next = "listening"; lv = Math.min(1, micLevel * 8); }
+  }
+  orb.style.setProperty("--lv", lv.toFixed(3));
+  if (next !== phase) {
+    phase = next; orb.className = phase;
+    stateEl.innerHTML = `<b>${LABEL[phase][0]}</b><span class="muted">${LABEL[phase][1]}</span>`;
+  }
+}
+
+// —— 采集麦克风，重采样成 16kHz PCM，每 100ms 发一包 ——
+const WORKLET = `class Tap extends AudioWorkletProcessor {
+  process(inputs) { if (inputs[0][0]) this.port.postMessage(inputs[0][0].slice(0)); return true; }
+}
+registerProcessor("tap", Tap);`;
+
+// 挂断：关麦克风、停播放、断开连接；服务端随之关闭实时会话
+function hangUp(text) {
+  stopPlayback();
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  if (ws) { ws.onclose = null; ws.close(); }
+  if (ctx) ctx.close();
+  stream = ws = ctx = null; thinking = false;
+  phase = "idle"; orb.className = ""; orb.title = "重新拨通";
+  stateEl.innerHTML = `<b>${text}</b><span class="muted">点击圆球重新拨通</span>`;
+  hangBtn.style.display = "none";
+}
+
+async function start() {
+  phase = "connecting"; orb.className = "connecting";
+  stateEl.innerHTML = `<b>${LABEL.connecting[0]}</b><span class="muted">${LABEL.connecting[1]}</span>`;
+  panel.querySelectorAll(".turn").forEach((el) => el.remove());
+  lat.style.display = "none"; turn = null;
+  ctx = new AudioContext();
+  analyser = ctx.createAnalyser(); analyser.fftSize = 256; analyser.connect(ctx.destination);
+  stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: "application/javascript" })));
+  const tap = new AudioWorkletNode(ctx, "tap");
+  ctx.createMediaStreamSource(stream).connect(tap);
+
+  ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => { hangBtn.style.display = "block"; orb.title = "挂断"; };
+  ws.onclose = () => hangUp("连接已断开");
+  ws.onmessage = (e) => {
+    if (e.data instanceof ArrayBuffer) { play(e.data); return; }
+    const m = JSON.parse(e.data);
+    if (m.type === "state") applyState(m.state);
+    else if (m.type === "interrupt") { stopPlayback(); thinking = false; newTurn(); }
+    else if (m.type === "speech_stopped") { thinking = true; if (!turn) newTurn(); }
+    else if (m.type === "user") {
+      const t = turn || newTurn();
+      t.el.querySelector(".u").textContent = m.text; capUser.textContent = "你：" + m.text;
+    }
+    else if (m.type === "assistant_delta") {
+      const t = turn || newTurn();
+      t.el.querySelector(".a").textContent += m.text; capBot.textContent += m.text;
+      panel.scrollTop = panel.scrollHeight;
+    }
+    else if (m.type === "assistant_done") { if (m.final || turn?.el.querySelector(".a").textContent) thinking = false; }
+    else if (m.type === "tool") {
+      const t = turn || newTurn(), text = toolText(m);
+      const chip = document.createElement("span"); chip.textContent = text;
+      if (m.name.startsWith("get_")) chip.className = "q";
+      t.el.querySelector(".calls").appendChild(chip);
+      if (m.ms != null) { t.marks.push({ ms: m.ms, text }); drawTrack(t); }
+    }
+    else if (m.type === "latency") {
+      thinking = false;
+      if (turn) { turn.speakMs = m.ms; drawTrack(turn); }
+      lat.textContent = `说完 → 开口 ${(m.ms / 1000).toFixed(2)}s`; lat.style.display = "inline-block";
+    }
+    else if (m.type === "error") addError(m.message);
+    else if (m.type === "hangup") {  // 模型道别后挂断：等道别播完再断开
+      const wait = Math.max(0, nextTime - ctx.currentTime) * 1000;
+      setTimeout(() => hangUp("通话已结束"), wait + 300);
+    }
+  };
+
+  const ratio = ctx.sampleRate / 16000;
+  let source = [], pos = 0, pending = [];
+  tap.port.onmessage = (e) => {
+    let sum = 0; for (const v of e.data) sum += v * v;
+    micLevel = micLevel * 0.7 + Math.sqrt(sum / e.data.length) * 0.3;
+    source.push(...e.data);  // Float32，采样率 ctx.sampleRate
+    while (pos + 1 < source.length) {  // 线性插值降采样到 16kHz，插值位置跨块接续
+      const i = Math.floor(pos), f = pos - i;
+      pending.push(source[i] * (1 - f) + source[i + 1] * f);
+      pos += ratio;
+    }
+    const used = Math.floor(pos);
+    source = source.slice(used); pos -= used;
+    while (pending.length >= 1600 && ws && ws.readyState === WebSocket.OPEN) {
+      const chunk = pending.splice(0, 1600);
+      const pcm = new Int16Array(chunk.map((v) => Math.max(-1, Math.min(1, v)) * 32767));
+      ws.send(pcm.buffer);
+    }
+  };
+}
+orb.onclick = () => {
+  if (ws) { hangUp("通话已结束"); return; }
+  start().catch((err) => hangUp("启动失败：" + err.message));
+};
+hangBtn.onclick = () => hangUp("通话已结束");
+</script>
+</body>
+</html>

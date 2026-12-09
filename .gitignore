@@ -1,0 +1,17 @@
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+.DS_Store
+results/*
+!results/README.md
+!results/20261209-170101/
+!results/20261209-170101/**
+!results/20261209-173519/
+!results/20261209-173519/**
+!results/20261209-202233/
+!results/20261209-202233/**
+!results/20261209-203906/
+!results/20261209-203906/**
+!results/20261209-204330/
+!results/20261209-204330/**

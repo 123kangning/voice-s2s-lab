@@ -1,0 +1,191 @@
+"""实时体验 Demo：浏览器说话，E1 实时模型回答，并在页面上看到虚拟会议室被工具操控的效果。
+
+  uv run python -m voice_s2s_lab.demo        # 会自动打开 http://localhost:8765；加 --no-open 则不打开
+
+工具、系统提示词、会议室状态都复用实验代码（room.py、e1_omni 的会话配置），区别有两处：
+1. 开启服务端自动判停（像打电话），评测时是关掉的。所以这里看到的时延多了判停等待，不能和评测数据直接比。
+2. 多一个 end_call 工具和一句提示词，用户说「挂了 / 再见」时模型道别后挂断。评测的工具和提示词不变。
+
+浏览器 ←→ 本服务（WebSocket）：上行是 16kHz PCM 二进制帧；下行是 24kHz PCM 二进制帧（回复语音）和 JSON 消息
+（state / user / speech_stopped / assistant_delta / assistant_done / tool / interrupt / latency / hangup / error）。
+页面的 3D 会议室用 three.js（static/three/，MIT 协议），由本服务直接提供。
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import json
+import threading
+import time
+import webbrowser
+from pathlib import Path
+from typing import Any
+
+from websockets.asyncio.server import ServerConnection, serve
+from websockets.datastructures import Headers
+from websockets.http11 import Request, Response
+
+from voice_s2s_lab.config import dashscope_client, dashscope_config
+from voice_s2s_lab.e1_omni import MAX_ROUNDS, OmniRunner
+from voice_s2s_lab.room import Room, parse_args
+
+END_CALL = {
+    "type": "function",
+    "function": {
+        "name": "end_call",
+        "description": "结束本次通话。用户表示要挂断、说再见或没有其他事了时调用。",
+        "parameters": {"type": "object", "properties": {}, "required": []},
+    },
+}
+END_CALL_PROMPT = "\n用户表示要结束通话（比如挂了吧、再见、没事了）时，调用 end_call，调用后会让你说一句简短的道别。"
+
+PORT = 8765
+PAGE = Path(__file__).with_name("demo.html")
+THREE = Path(__file__).with_name("static") / "three"  # 页面 3D 场景用的 three.js，随仓库分发，不走 CDN
+STATIC = {f"/static/three/{name}": THREE / name for name in ("three.module.js", "three.core.js", "OrbitControls.js")}
+KEY_HINT = "请检查 .env 里的 DASHSCOPE_API_KEY 是否正确，以及阿里云百炼是否已开通（北京地域）。"
+
+
+def _serve_page(connection: ServerConnection, request: Request) -> Response | None:
+    if request.headers.get("Upgrade", "").lower() == "websocket":
+        return None  # 交给 WebSocket 处理
+    if request.path in STATIC:
+        body = STATIC[request.path].read_bytes()
+        return Response(200, "OK", Headers([("Content-Type", "text/javascript; charset=utf-8")]), body)
+    body = PAGE.read_bytes()
+    return Response(200, "OK", Headers([("Content-Type", "text/html; charset=utf-8")]), body)
+
+
+class DemoSession:
+    """一个浏览器连接对应一个实时会话和一个虚拟会议室；读事件在后台线程，结果推回浏览器。"""
+
+    def __init__(self, ws: ServerConnection, loop: asyncio.AbstractEventLoop, client, cfg) -> None:
+        self.ws, self.loop = ws, loop
+        self.room = Room()
+        self.session = client.audio.realtime.connect(model=cfg.omni_model)
+        config = OmniRunner(client, cfg)._session_config()
+        config.pop("turn_detection")  # 用服务端默认的自动判停
+        config["tools"] = [*config["tools"], END_CALL]
+        config["instructions"] += END_CALL_PROMPT
+        self.config = config
+        self.ending = False  # 模型已调用 end_call，等道别那一轮说完就挂断
+        self.rounds = 0  # 这次用户开口后模型已生成几次；到上限就不再 response.create
+        self.speech_stopped_at: float | None = None
+        self.first_audio_sent = False
+
+    def push(self, message: dict[str, Any] | bytes) -> None:
+        data = message if isinstance(message, bytes) else json.dumps(message, ensure_ascii=False)
+        asyncio.run_coroutine_threadsafe(self.ws.send(data), self.loop)
+
+    def start(self) -> None:
+        self.session.connect()
+        self.session.send_event({"type": "session.update", "session": self.config})
+        threading.Thread(target=self._read_events, daemon=True).start()
+        self.push({"type": "state", "state": self.room.state})
+
+    def close(self) -> None:
+        self.session.close()
+
+    def _read_events(self) -> None:
+        calls: list[dict[str, Any]] = []
+        spoke = False  # 这一轮 response 是否已经出过声音
+        try:
+            for event in self.session.events():
+                kind = event.get("type")
+                if kind == "input_audio_buffer.speech_started":
+                    self.rounds = 0  # 新的一句，轮数重新算
+                    self.push({"type": "interrupt"})  # 用户开口：页面立刻停掉正在播的回复
+                elif kind == "input_audio_buffer.speech_stopped":
+                    self.speech_stopped_at, self.first_audio_sent = time.monotonic(), False
+                    self.push({"type": "speech_stopped"})  # 页面切到「思考中」，开始这一轮的时间线
+                elif kind == "conversation.item.input_audio_transcription.completed":
+                    self.push({"type": "user", "text": event.get("transcript", "")})
+                elif kind == "response.audio.delta":
+                    if not self.first_audio_sent and self.speech_stopped_at is not None:
+                        self.first_audio_sent = True
+                        self.push({"type": "latency", "ms": self._since_stop()})
+                    self.push(base64.b64decode(event["delta"]))
+                    spoke = True
+                elif kind == "response.audio_transcript.delta":
+                    self.push({"type": "assistant_delta", "text": event.get("delta", "")})
+                elif kind == "response.function_call_arguments.done":
+                    calls.append(event)
+                elif kind == "response.done":
+                    self.rounds += 1
+                    self.push({"type": "assistant_done"})
+                    if self.ending:  # 道别那一轮说完了
+                        self.push({"type": "hangup"})  # 页面等道别播完再断开
+                        return
+                    if calls:
+                        self._run_tools(calls)
+                        calls = []
+                        if self.ending and spoke:  # 调 end_call 的同时已经道过别，不再多说一轮
+                            self.push({"type": "hangup"})
+                            return
+                        if self.rounds >= MAX_ROUNDS and not self.ending:
+                            # 工具结果已回填，但不再请求下一轮，避免一直调工具停不下来
+                            self.push({"type": "assistant_done", "final": True})
+                        else:
+                            self.session.create_response()  # 带着工具结果再说一轮
+                    spoke = False
+                elif kind == "error":
+                    message = json.dumps(event.get("error"), ensure_ascii=False)
+                    if "auth" in message.lower() or "apikey" in message.lower():
+                        message += "\n" + KEY_HINT
+                    self.push({"type": "error", "message": message})
+        except Exception as exc:  # 连接断开等，告诉页面
+            self.push({"type": "error", "message": f"{type(exc).__name__}: {exc}"})
+
+    def _since_stop(self) -> int | None:
+        """距离判定用户说完过了多少毫秒，给页面画时间线。"""
+        return None if self.speech_stopped_at is None else int((time.monotonic() - self.speech_stopped_at) * 1000)
+
+    def _run_tools(self, calls: list[dict[str, Any]]) -> None:
+        for call in calls:
+            if call["name"] == "end_call":
+                self.ending = True
+                self.push({"type": "tool", "name": "end_call", "args": {}, "result": {"ok": True}, "ms": self._since_stop()})
+                self.session.create_item({"type": "function_call_output", "call_id": call["call_id"], "output": '{"ok": true}'})
+                continue
+            arguments = call.get("arguments") or "{}"
+            output = self.room.execute_json(call["name"], arguments)
+            self.push({"type": "tool", "name": call["name"], "args": parse_args(arguments),
+                       "result": json.loads(output), "ms": self._since_stop()})
+            self.session.create_item({"type": "function_call_output", "call_id": call["call_id"], "output": output})
+        self.push({"type": "state", "state": self.room.state})
+
+
+async def main(open_browser: bool) -> None:
+    cfg = dashscope_config()
+    client = dashscope_client(cfg)
+    loop = asyncio.get_running_loop()
+
+    async def handle(ws: ServerConnection) -> None:
+        demo = DemoSession(ws, loop, client, cfg)
+        try:
+            await asyncio.to_thread(demo.start)
+        except Exception as exc:  # 多半是 key 不对或服务没开通：把原因告诉页面
+            reason = "API Key 无效或没有权限（401）" if "401" in str(exc) else str(exc)[:200]
+            await ws.send(json.dumps({"type": "error", "message": f"连接模型失败：{reason}。{KEY_HINT}"}, ensure_ascii=False))
+            return
+        try:
+            async for message in ws:
+                if isinstance(message, bytes):
+                    await asyncio.to_thread(demo.session.append_audio, message)
+        finally:
+            await asyncio.to_thread(demo.close)
+
+    async with serve(handle, "localhost", PORT, process_request=_serve_page, max_size=None):
+        url = f"http://localhost:{PORT}"
+        print(f"Demo 已启动：{url}  （模型 {cfg.omni_model}，Ctrl+C 退出）")
+        if open_browser:
+            webbrowser.open(url)
+        await asyncio.Future()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--no-open", action="store_true", help="不自动打开浏览器")
+    asyncio.run(main(open_browser=not parser.parse_args().no_open))

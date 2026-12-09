@@ -1,0 +1,21 @@
+[project]
+name = "voice-s2s-lab"
+version = "0.1.0"
+description = "会议室语音控制场景下，级联(ASR+LLM+TTS)与端到端语音模型的时延与工具调用对照实验"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "dashscope>=2.1.5",
+    "openai>=3.66.0",
+    "python-dotenv>=1.2.4",
+    "websockets>=17.4",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.6,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

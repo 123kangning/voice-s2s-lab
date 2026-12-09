@@ -1,0 +1,41 @@
+# voice-s2s-lab 协作说明
+
+会议室语音控制场景下，级联（ASR → LLM → TTS）与端到端语音模型的对照实验。实验设计、计时口径和运行方法见 `README.md`，新手启动步骤见 `AGENTS.md`。
+
+## 约定（不要违反）
+
+- **准备公开到 GitHub**：不得引入私有代码、内部接口地址或任何 token。会议室是虚构的（`room.py`）。
+- **计时口径**：所有时延都从 t0 算起，t0 是输入音频真实播完的时刻（`audio.send_paced` 的返回值）。两边都不让服务端判断用户是否说完：E0 到 t0 就 stop ASR，E1 设 `turn_detection: null` 后手动 commit。连接都在 t0 之前建好。改动计时相关代码时必须保持两边口径一致。
+- **公平性**：E0/E1 共用同一套工具、系统提示词、用例和输入音频。改提示词或工具时两边同时生效，不要只给一边调。
+- **刻意不用 LangGraph**：手写最小循环，便于精确计时；E1 的对话状态在服务端，也套不进图框架。E2 或接入业务时再考虑。
+- **刻意不加兜底逻辑**（人工二次确认、参数白名单校验、"不支持就拦截"之类）：实验测的是模型本身的能力。
+- **保持轻量**：不做语音唤醒（2026-12-09 讨论过流式 ASR 听唤醒词 / 本地唤醒模型两种方案，用户决定不做）。
+- key 放在 `.env`（已加入 gitignore），缺 key 时直接报错退出。
+
+## 已确定的决策
+
+1. E1 默认 `qwen-audio-3.1-realtime-flash`（2026-12-08 冒烟对比后从 `qwen3.8-omni-flash-realtime` 换过来：同单价、更稳、实际更省）；omni 用 `OMNI_MODEL=qwen3.8-omni-flash-realtime OMNI_VOICE=Tina` 可切回对比。
+2. E0 的文本模型默认 `deepseek-v4-pro`（2026-12-09）；Flash 只做对照。
+3. 第一阶段只做 E0 + E1。E2（半级联：端到端模型做前台，需要办事时委托文本 LLM）等有了数据再决定。
+4. DeepSeek 用官方 API。
+
+## 现状
+
+- 虚拟会议室 13 个工具：灯（只有开关）、电视开关、画面来源 rooms / hdmi（无线投屏是主机自带方式，走 rooms；不支持 AirPlay、Miracast、Chromecast）、空调拆成查询 / 开关 / 温度 / 模式 / 风速（调温度、模式、风速时空调没开会自动打开）、签到、签出、主机音量只有 set_volume（相对调节要先查）、两个查询工具（空调单独查）、报修。设置类工具只返回 ok，不回带状态。
+- 用例 52 条 / 67 轮。多数对设备状态判分；查询对调用判分。`severity` 见 README。`initial` 指定用例的初始设备状态。多轮时 E0 共用 messages、E1 共用一个 Realtime 会话，Room 跨轮保留。
+- 已知缺陷，先不改：空调已开时说「没开才打开并调到二十五度」，E1 会查到开着仍把温度设成 25。x03、x21、x22、x23 都复现过；把两个动作都放进「才 / 只有」里也没用。页面上先开过空调再说这句，有时会做对，因为会话里有上一句。
+- 用例 `severity`：0 轻度可接受（越界请求），1 一般不自动放过，2 严重不能接受。m11 第二遍状态已是目标值算通过，不要求再调一次。
+- 明细记录了用量（E1 `usage`；E0 `llm_usage`、`asr_audio_s`、`tts_chars`），`pricing.py` 按单价算出每轮 `cost_yuan`。单价来源和历次成本对比见 `docs/cost.md`。
+- 工具：`trace` 抓 E1 的完整事件时间线（协议细节整理在 `docs/e1-protocol.md`）；`doctor` 做环境自检；`demo` 是浏览器实时体验（只做 E1、开服务端自动判停、有挂断按钮和只在 Demo 里的 `end_call` 工具，评测工具不变）。
+
+## 已核实的外部接口细节
+
+- dashscope SDK 2.1.5：`client.audio.asr.recognize(...)`、`client.audio.tts.connect(...)`、`client.audio.realtime.connect(model=...)`，事件用迭代器读（`results()` / `audio_chunks()` / `events()`），读放在单独线程、主线程发送。
+- workspace 可选：不填时 SDK 回退公共网关 `dashscope.aliyuncs.com` 并打一条 warning，omni 和 qwen-audio 实时模型都能用。
+- E1 的 `session.update` 按原始事件格式直接发送（`e1_omni._session_config`），服务端接受 `audio.input/output.format`、`turn_detection: null` 和 OpenAI 格式的 tools。工具调用看 `response.function_call_arguments.done`，回填 `function_call_output` 后再 `response.create`。调用工具的那一轮也可能出语音（omni 常先说"好的，这就……"）。
+- DeepSeek：`base_url=https://api.deepseek.com`。`deepseek-flash` = DeepSeek-V4.1-Flash-1017（旧名 `deepseek-v4-flash` 仍可用，会路由到它）；`deepseek-v4-pro` 官方公告说会改走 V4.1-Flash，但价格页仍单列 V4-Pro-0813，2026-12-09 实测两个名字的 `system_fingerprint`、temperature=0 的输出、速度都不同，确实是两个模型。非高峰半价（北京时间工作日 9–12、14–18 点为高峰）。思考模式默认开启，关闭：`extra_body={"thinking": {"type": "disabled"}}`。
+- 输入音频：TTS 会把「HDMI」读成「HD MI」，`synth.SPELL_OUT` 合成时用 SSML `<say-as interpret-as="characters">` 连读（用户人耳确认）。「报修」→「报销」（c45）、「签出」→「迁出」（m02-4）、「无线」→「无限」（x14）、「二十」→「二10」（x17）是 ASR 识别错，用户听过读音正常，属于 ASR 的真实弱点，保留。分析 E0 失败时先看转写。
+
+## 本机环境注意
+
+- 在 cc-remote 里跑时，环境里有空的 `DASHSCOPE_API_KEY` / `DEEPSEEK_API_KEY` / `DASHSCOPE_WORKSPACE_ID`，还有 `DEEPSEEK_MODEL=deepseek-flash`；`load_dotenv` 不覆盖已有变量，要先 `unset DASHSCOPE_API_KEY DASHSCOPE_WORKSPACE_ID DEEPSEEK_API_KEY DEEPSEEK_MODEL` 再跑。用户自己的 shell 配置里没有这些。
