@@ -66,4 +66,4 @@ uv 会自动准备 Python 3.11，不需要另装 Python。
 
 ## 如果用户还想跑评测
 
-需要 DeepSeek Key：请用户在 https://platform.deepseek.com/api_keys 创建（需要先充少量余额），自己填到 `.env` 的 `DEEPSEEK_API_KEY`。自检通过后，按 README 的"想跑评测"一节运行，先用 `--cases c06,x06,m02` 跑几条确认没问题，再问用户要不要跑全量。
+需要 DeepSeek Key：请用户在 https://platform.deepseek.com/api_keys 创建（需要先充少量余额），自己填到 `.env` 的 `DEEPSEEK_API_KEY`。自检通过后，按 `results/README.md` 的「自己重跑」运行，先用 `--cases c06,x06,m02` 跑几条确认没问题，再问用户要不要跑全量。
