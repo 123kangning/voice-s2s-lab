@@ -23,6 +23,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
+from dashscope.errors import DashScopeError
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.datastructures import Headers
 from websockets.http11 import Request, Response
@@ -72,6 +73,7 @@ class DemoSession:
         self.config = config
         self.ending = False  # 模型已调用 end_call，等道别那一轮说完就挂断
         self.rounds = 0  # 这次用户开口后模型已生成几次；到上限就不再 response.create
+        self.owe_reply = False  # 用户的话在我们手动发起的 response 进行中被判停，服务端没回答，要补一次
         self.speech_stopped_at: float | None = None
         self.first_audio_sent = False
 
@@ -92,7 +94,7 @@ class DemoSession:
         calls: list[dict[str, Any]] = []
         spoke = False  # 这一轮 response 是否已经出过声音
         try:
-            for event in self.session.events():
+            for event in self._events():
                 kind = event.get("type")
                 if kind == "input_audio_buffer.speech_started":
                     self.rounds = 0  # 新的一句，轮数重新算
@@ -124,11 +126,13 @@ class DemoSession:
                         if self.ending and spoke:  # 调 end_call 的同时已经道过别，不再多说一轮
                             self.push({"type": "hangup"})
                             return
-                        if self.rounds >= MAX_ROUNDS and not self.ending:
+                        if self.rounds >= MAX_ROUNDS and not self.ending and not self.owe_reply:
                             # 工具结果已回填，但不再请求下一轮，避免一直调工具停不下来
                             self.push({"type": "assistant_done", "final": True})
                         else:
-                            self.session.create_response()  # 带着工具结果再说一轮
+                            self._respond()  # 带着工具结果再说一轮
+                    elif self.owe_reply:
+                        self._respond()
                     spoke = False
                 elif kind == "error":
                     message = json.dumps(event.get("error"), ensure_ascii=False)
@@ -137,6 +141,26 @@ class DemoSession:
                     self.push({"type": "error", "message": message})
         except Exception as exc:  # 连接断开等，告诉页面
             self.push({"type": "error", "message": f"{type(exc).__name__}: {exc}"})
+
+    def _events(self):
+        """读服务端事件。请求类错误（invalid_request_error）SDK 会抛出但不断开连接，处理后接着读。"""
+        while True:
+            try:
+                yield from self.session.events()
+                return
+            except DashScopeError as exc:
+                error = (exc.body if isinstance(exc.body, dict) else {}).get("error") or {}
+                if error.get("type") != "invalid_request_error":
+                    raise
+                if error.get("param") == "input_audio_buffer.speech_stopped":
+                    # 我们手动发起的 response 还没说完时用户又说了一句：这句已经进了历史，但服务端没自动回答
+                    self.owe_reply = True
+                else:
+                    self.push({"type": "error", "message": json.dumps(error, ensure_ascii=False)})
+
+    def _respond(self) -> None:
+        self.owe_reply = False  # 新的 response 会带上历史里所有用户的话
+        self.session.create_response()
 
     def _since_stop(self) -> int | None:
         """距离判定用户说完过了多少毫秒，给页面画时间线。"""
