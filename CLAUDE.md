@@ -27,6 +27,7 @@
 - 用例 52 条 / 67 轮。多数对设备状态判分；查询对调用判分。`severity`：0 轻度可接受（越界请求），1 一般不自动放过，2 严重不能接受。`initial` 指定用例的初始设备状态。多轮时 E0 共用 messages、E1 共用一个 Realtime 会话，Room 跨轮保留。
 - 已知缺陷，先不改：空调已开时说「没开才打开并调到二十五度」，E1 会查到开着仍把温度设成 25。x03、x21、x22、x23 都复现过；把两个动作都放进「才 / 只有」里也没用。页面上先开过空调再说这句，有时会做对，因为会话里有上一句。m11 第二遍状态已是目标值算通过，不要求再调一次。
 - 明细记录了用量（E1 `usage`；E0 `llm_usage`、`asr_audio_s`、`tts_chars`），`pricing.py` 按单价算出每轮 `cost_yuan`。单价来源和历次成本对比见 `docs/cost.md`。
+- 原理笔记：级联和端到端在模型内部差在哪（分词、音频编码、Thinker–Talker）见 `docs/how-omni-works.md`。
 - 工具：`trace` 抓 E1 的完整事件时间线（协议细节整理在 `docs/e1-protocol.md`）；`doctor` 做环境自检；`demo` 是浏览器实时体验（只做 E1、开服务端自动判停、有挂断按钮和只在 Demo 里的 `end_call` 工具，评测工具不变）。
 
 ## 已核实的外部接口细节
@@ -35,7 +36,7 @@
 - workspace 可选：不填时 SDK 回退公共网关 `dashscope.aliyuncs.com` 并打一条 warning，omni 和 qwen-audio 实时模型都能用。
 - E1 的 `session.update` 按原始事件格式直接发送（`e1_omni._session_config`），服务端接受 `audio.input/output.format`、`turn_detection: null` 和 OpenAI 格式的 tools。工具调用看 `response.function_call_arguments.done`，回填 `function_call_output` 后再 `response.create`。调用工具的那一轮也可能出语音（omni 常先说"好的，这就……"）。
 - Demo 的服务端 VAD（2026-12-09 实测）：不传 `turn_detection` 时为 `{type: server_vad, threshold: 0.5, silence_duration_ms: 800}`。用户开口（`speech_started`）时服务端会结束正在进行的 response；调工具后服务端不会自己继续，必须 `response.create`。手动 `response.create` 若在用户开口后才到，用户说完时服务端报 `invalid_request_error`（`param: input_audio_buffer.speech_stopped`）且不回答，`demo.py` 用 `owe_reply` 补答。
-- 临时 API Key（2026-12-09 实测）：`POST https://dashscope.aliyuncs.com/api/v1/tokens?expire_in_seconds=N`（Bearer 长期 Key，N 取 1～1800，默认 60）返回 `st-` 开头的 `token`。它放进 Realtime WebSocket 握手的 `Authorization: Bearer` 能正常建连对话；只在建连时校验，5 秒过期后等 20 秒再发请求仍正常。官方文档只说临时 Key 用于不可信环境、WebSocket 页只写「不要把长期 Key 放进客户端」并链到临时 Key 页，没明写可用于 WebSocket；官方明写的客户端方案是 AOQ（`/api/v1/webrtc/realtime` 换 token + AOQ SDK）。临时 Key 继承长期 Key 全部权限、不能提前作废。
+- 临时 API Key（2026-12-09 实测）：`POST https://dashscope.aliyuncs.com/api/v1/tokens?expire_in_seconds=N`（Bearer 长期 Key，N 取 1～1800，默认 60）返回 `st-` 开头的 `token`。它放进 Realtime WebSocket 握手的 `Authorization: Bearer` 能正常建连对话；只在建连时校验，5 秒过期后等 20 秒再发请求仍正常。官方文档只说临时 Key 用于不可信环境、WebSocket 页只写「不要把长期 Key 放进客户端」并链到临时 Key 页，没明写可用于 WebSocket；官方客户端方案有标准 WebRTC（`/api/v1/webrtc/realtime` 交换 SDP，无专门 SDK，只支持服务端 VAD）和 AOQ（同一地址换 token + AOQ SDK，官方唯一明说做了弱网优化的方式）。各厂商 WebSocket / WebRTC 支持、商用、数据和私有化对照见 `docs/providers.md`（2026-12-10）。临时 Key 继承长期 Key 全部权限、不能提前作废。
 - SDK 收到服务端 `error` 事件会抛 `DashScopeError`（事件不会交给循环）；`invalid_request_error` 不断开连接，其他类型会断开。SDK 读超时默认 300 秒，无心跳、无重连。
 - DeepSeek：`base_url=https://api.deepseek.com`。`deepseek-flash` = DeepSeek-V4.1-Flash-1017（旧名 `deepseek-v4-flash` 仍可用，会路由到它）；`deepseek-v4-pro` 官方公告说会改走 V4.1-Flash，但价格页仍单列 V4-Pro-0813，2026-12-09 实测两个名字的 `system_fingerprint`、temperature=0 的输出、速度都不同，确实是两个模型。非高峰半价（北京时间工作日 9–12、14–18 点为高峰）。思考模式默认开启，关闭：`extra_body={"thinking": {"type": "disabled"}}`。
 - 输入音频：TTS 会把「HDMI」读成「HD MI」，`synth.SPELL_OUT` 合成时用 SSML `<say-as interpret-as="characters">` 连读（用户人耳确认）。「报修」→「报销」（c45）、「签出」→「迁出」（m02-4）、「无线」→「无限」（x14）、「二十」→「二10」（x17）是 ASR 识别错，用户听过读音正常，属于 ASR 的真实弱点，保留。分析 E0 失败时先看转写。
