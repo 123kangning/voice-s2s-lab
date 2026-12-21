@@ -8,8 +8,9 @@
 3. 签出、报修要二次确认：第一次调用不执行，等用户下一句话之后同名同参再调一次才执行。评测里不确认。
 4. 不限连续生成次数（评测是 5 次），只在同一工具同样参数连续调用 5 次时停下，演示「把功能都过一遍」时不会中途停下。
 
-浏览器 ←→ 本服务（WebSocket）：上行是 16kHz PCM 二进制帧；下行是 24kHz PCM 二进制帧（回复语音）和 JSON 消息
-（state / user / speech_stopped / assistant_delta / assistant_done / tool / interrupt / latency / hangup / error）。
+浏览器 ←→ 本服务（WebSocket）：上行是 16kHz PCM 二进制帧和 played 消息（某段回复播完了）；下行是 24kHz PCM 二进制帧
+（回复语音）和 JSON 消息（state / user / speech_stopped / assistant_delta / assistant_done / tool / interrupt / latency /
+await_playout / hangup / error）。带工具的回复等页面回报播完才执行工具，播放进度以页面为准，服务端不估算。
 页面的 3D 会议室用 three.js（static/three/，MIT 协议），由本服务直接提供。
 """
 
@@ -23,7 +24,7 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from dashscope.errors import DashScopeError
 from websockets.asyncio.server import ServerConnection, serve
@@ -58,12 +59,40 @@ NEED_CONFIRM = {
 
 # 不限总步数（「把功能都过一遍」很长但正常，用户开口也能随时打断）；只防死循环：同一工具同样参数连续调这么多次就不再请求
 REPEAT_LIMIT = 5
+MAX_RECOVER = 2  # 会话意外断开时连续重连的次数上限，超过就挂断
 
 PORT = 8765
 PAGE = Path(__file__).with_name("demo.html")
 THREE = Path(__file__).with_name("static") / "three"  # 页面 3D 场景用的 three.js，随仓库分发，不走 CDN
 STATIC = {f"/static/three/{name}": THREE / name for name in ("three.module.js", "three.core.js", "OrbitControls.js")}
 KEY_HINT = "请检查 .env 里的 DASHSCOPE_API_KEY 是否正确，以及阿里云百炼是否已开通（北京地域）。"
+
+
+def classify_error(error: dict[str, Any]) -> tuple[Literal["retry_turn", "notify", "fatal"], str | None]:
+    """把服务商（百炼）的错误翻译成 Demo 的处理方式。服务商特有的错误码只出现在这里，换服务商只改这一处。
+
+    返回 (动作, 给用户看的话)：
+      retry_turn  用户的话进了历史，但服务端没回答，补答一次
+      notify      告诉用户，会话照常；如果服务端随后关了会话，由 _recover 重连兜底
+      fatal       会话不可用，交给 _recover 重连
+    """
+    if error.get("type") != "invalid_request_error":
+        return "fatal", None
+    if error.get("param") == "input_audio_buffer.speech_stopped":
+        # 我们手动发起的回复还没说完时用户又说了一句（2026-12-09 实测）
+        return "retry_turn", None
+    if error.get("code") == "data_inspection_failed":
+        # 内容安全审核拦下了用户的话，之后会话不可用（2026-12-22 实测）
+        return "notify", "这句话没通过服务商的内容安全审核。"
+    return "notify", json.dumps(error, ensure_ascii=False)
+
+
+def _close_quietly(session) -> None:
+    """关掉一个已经断了或只开了一半的实时会话；它本来就坏了，关的时候再报错也不用管。"""
+    try:
+        session.close()
+    except Exception:
+        pass
 
 
 def _serve_page(connection: ServerConnection, request: Request) -> Response | None:
@@ -82,22 +111,19 @@ class DemoSession:
     def __init__(self, ws: ServerConnection, loop: asyncio.AbstractEventLoop, client, cfg) -> None:
         self.ws, self.loop = ws, loop
         self.room = Room()
-        self.session = client.audio.realtime.connect(model=cfg.omni_model)
+        self.connect_session = lambda: client.audio.realtime.connect(model=cfg.omni_model)
+        self.session = self.connect_session()
+        self.closed = False  # 页面断开：实时会话随之关闭，不再重连
+        self.failures = 0  # 连续意外断开的次数；一轮对话正常完成就清零
         config = OmniRunner(client, cfg)._session_config()
         config.pop("turn_detection")  # 用服务端默认的自动判停
         config["tools"] = [*config["tools"], END_CALL]
         config["instructions"] += END_CALL_PROMPT
         self.config = config
         self.ending = False  # 模型已调用 end_call，等道别那一轮说完就挂断
-        self.user_turn = 0  # 用户说完、进了对话历史的句数，用来判断两次调用之间用户有没有说过话
-        self.response_turn = 0  # 当前这次回答开始生成时的 user_turn，即模型生成它时看到了几句用户的话
-        # 待确认的调用：(工具名, 参数) → 提出时的 response_turn。按调用分开记，签出和报修、不同类别的报修同时提出时互不覆盖
-        self.pending: dict[tuple[str, str], int] = {}
-        self.last_call: tuple[str, dict[str, Any]] | None = None  # 这次用户开口后最近一次工具调用 (工具名, 参数)
-        self.repeats = 0  # last_call 连续出现的次数；到 REPEAT_LIMIT 就不再 response.create
-        self.owe_reply = False  # 用户的话在我们手动发起的 response 进行中被判停，服务端没自动回答，要补一次
-        self.response_open = 0  # 已收到 response.created、还没收到 response.done 的个数
-        self.create_inflight = False  # 已发出 response.create，服务端还没确认
+        self.playout_seq = 0  # await_playout 的编号，跨会话递增，旧会话迟到的「播完了」对不上
+        self.lock = threading.RLock()  # 读事件线程和页面「播完了」消息都会改会话状态
+        self._reset_turn_state()
         self.log: SessionLog | None = None
         self.speech_stopped_at: float | None = None
         self.first_audio_sent = False
@@ -109,13 +135,18 @@ class DemoSession:
     def start(self) -> None:
         self.log = SessionLog.open()
         print(f"排查日志：{self.log.display}", flush=True)
+        self._open()
+        self.push({"type": "state", "state": self.room.state})
+
+    def _open(self) -> None:
+        """连上实时会话并开始读事件；首次连接和断线重连都走这里。"""
         self.session.connect()
         self.session.send_event({"type": "session.update", "session": self.config})
         self._log("→", "session.update")
-        threading.Thread(target=self._read_events, daemon=True).start()
-        self.push({"type": "state", "state": self.room.state})
+        threading.Thread(target=self._read_events, args=(self.session,), daemon=True).start()
 
     def close(self) -> None:
+        self.closed = True
         self.session.close()
         self._log("·", "close")
         if self.log is not None:
@@ -126,92 +157,152 @@ class DemoSession:
         if self.log is not None:
             self.log.write(direction, kind, **fields)
 
-    def _read_events(self) -> None:
+    def _read_events(self, session) -> None:
         calls: list[dict[str, Any]] = []
         spoke = False  # 这一轮 response 是否已经出过声音
         try:
-            for event in self._events():
-                if self.log is not None:
-                    self.log.server(event)
-                kind = event.get("type")
-                if kind == "input_audio_buffer.speech_started":
-                    self.last_call, self.repeats = None, 0  # 新的一句，重复次数重新算
-                    self.push({"type": "interrupt"})  # 用户开口：页面立刻停掉正在播的回复
-                elif kind == "input_audio_buffer.speech_stopped":
-                    self.speech_stopped_at, self.first_audio_sent = time.monotonic(), False
-                    self.push({"type": "speech_stopped"})  # 页面切到「思考中」，开始这一轮的时间线
-                elif kind == "conversation.item.input_audio_transcription.completed":
-                    self.push({"type": "user", "text": event.get("transcript", "")})
-                elif kind == "response.audio.delta":
-                    if not self.first_audio_sent and self.speech_stopped_at is not None:
-                        self.first_audio_sent = True
-                        self.push({"type": "latency", "ms": self._since_stop()})
-                    self.push(base64.b64decode(event["delta"]))
-                    spoke = True
-                elif kind == "response.audio_transcript.delta":
-                    self.push({"type": "assistant_delta", "text": event.get("delta", "")})
-                elif kind == "response.function_call_arguments.done":
-                    calls.append(event)
-                elif kind == "input_audio_buffer.committed":
-                    self.user_turn += 1  # 用开口计数不行：我们发起的回答可能在用户开口后才开始、却看不到这句话
-                elif kind == "response.created":
-                    self.response_turn = self.user_turn
-                    self.create_inflight = False
-                    self.response_open += 1
-                elif kind == "response.done":
-                    self._note_response_closed()
-                    if (event.get("response") or {}).get("status") == "cancelled":
-                        # 用户开口打断。calls 里可能已有工具：不执行、不回填。
-                        # 若这句新的话服务端没自动回答，再补一次。
-                        calls = []
-                        spoke = False
-                        self._answer_if_owed()
-                        continue
-                    self.push({"type": "assistant_done"})
-                    if self.ending:  # 道别那一轮说完了
-                        self.push({"type": "hangup"})  # 页面等道别播完再断开
+            for event in self._events(session):
+                with self.lock:
+                    if session is not self.session:  # 已经重连换了新会话，旧会话迟到的事件不处理
                         return
-                    if calls:
-                        self._run_tools(calls)
-                        calls = []
-                        if self.ending and spoke:  # 调 end_call 的同时已经道过别，不再多说一轮
-                            self.push({"type": "hangup"})
+                    if self.log is not None:
+                        self.log.server(event)
+                    kind = event.get("type")
+                    if kind == "input_audio_buffer.speech_started":
+                        self.last_call, self.repeats = None, 0  # 新的一句，重复次数重新算
+                        self.awaiting = None  # 还没播完的那段被打断，带的工具不执行，和被打断的回复同一规则
+                        self.push({"type": "interrupt"})  # 用户开口：页面立刻停掉正在播的回复
+                    elif kind == "input_audio_buffer.speech_stopped":
+                        self.speech_stopped_at, self.first_audio_sent = time.monotonic(), False
+                        self.push({"type": "speech_stopped"})  # 页面切到「思考中」，开始这一轮的时间线
+                    elif kind == "conversation.item.input_audio_transcription.completed":
+                        self.push({"type": "user", "text": event.get("transcript", "")})
+                    elif kind == "response.audio.delta":
+                        if not self.first_audio_sent and self.speech_stopped_at is not None:
+                            self.first_audio_sent = True
+                            self.push({"type": "latency", "ms": self._since_stop()})
+                        self.push(base64.b64decode(event["delta"]))
+                        spoke = True
+                    elif kind == "response.audio_transcript.delta":
+                        self.push({"type": "assistant_delta", "text": event.get("delta", "")})
+                    elif kind == "response.function_call_arguments.done":
+                        calls.append(event)
+                    elif kind == "input_audio_buffer.committed":
+                        self.user_turn += 1  # 用开口计数不行：我们发起的回答可能在用户开口后才开始、却看不到这句话
+                    elif kind == "response.created":
+                        self.response_turn = self.user_turn
+                        self.create_inflight = False
+                        self.response_open += 1
+                    elif kind == "response.done":
+                        self._note_response_closed()
+                        if (event.get("response") or {}).get("status") == "cancelled":
+                            # 用户开口打断。calls 里可能已有工具：不执行、不回填。
+                            # 若这句新的话服务端没自动回答，再补一次。
+                            calls = []
+                            spoke = False
+                            self._answer_if_owed()
+                            continue
+                        self.failures = 0  # 正常答完一轮，说明会话是好的
+                        self.push({"type": "assistant_done"})
+                        if self.ending:  # 道别那一轮说完了
+                            self.push({"type": "hangup"})  # 页面等道别播完再断开
                             return
-                        if self.repeats >= REPEAT_LIMIT and not self.ending and not self.owe_reply:
-                            # 工具结果已回填，但不再请求下一轮，避免同一个调用一直重复停不下来
-                            self.push({"type": "assistant_done", "final": True})
-                        else:
-                            self._respond()  # 带着工具结果再说一轮
-                    elif self.owe_reply:
-                        self._respond()
-                    spoke = False
-        except Exception as exc:  # 连接断开或读事件时自己的代码出错：告诉页面，并关掉实时会话
-            message = f"{type(exc).__name__}: {exc}"
+                        if calls:
+                            # 播放进度只有页面知道：让页面这段播完回一句「播完了」，那时再执行（on_played）
+                            self.playout_seq += 1
+                            self.awaiting = (self.playout_seq, calls, spoke)
+                            self._log("→", "await_playout", id=self.playout_seq)
+                            self.push({"type": "await_playout", "id": self.playout_seq})
+                            calls = []
+                        elif self.owe_reply:
+                            self._respond()
+                        spoke = False
+        except Exception as exc:  # 连接断开、服务端报错，或读事件时自己的代码出错
+            reason = f"{type(exc).__name__}: {exc}"
             self._log("·", "reader_error", name=type(exc).__name__, message=str(exc)[:300])
-            lowered = message.lower()
+        else:
+            reason = "实时会话被服务端关闭"
+        self._recover(session, reason)
+
+    def _recover(self, session, reason: str) -> None:
+        """会话意外结束时不让通话跟着断：换一个新会话接着聊，设备状态保留（对话历史在服务端，没法带过去）。
+        连续 MAX_RECOVER 次没恢复（建连失败、或连上后又马上断，比如 Key 失效）才说明原因并挂断；正常答完一轮清零。"""
+        with self.lock:
+            if self.closed or self.ending or session is not self.session:
+                return  # 用户挂断、道别后挂断，或已经换了新会话：断开是预期的
+            self._log("·", "recover", failures=self.failures, reason=reason[:300])
+            _close_quietly(session)
+            self._reset_turn_state()
+            # 页面可能停在「思考中」（被中断的那次回答永远等不到结束）：不管重连成不成，都先让它回到可说话的状态
+            self.push({"type": "assistant_done", "final": True})
+            while self.failures < MAX_RECOVER:  # 连上后又马上断，会再进来，和建连失败一起计数
+                self.failures += 1
+                try:
+                    self.session = self.connect_session()
+                    self._open()
+                    self.push({"type": "error", "message": "连接中断，已自动重新连上，可以接着说。之前聊的内容模型不记得了，会议室设备状态保留。"})
+                    return
+                except Exception as exc:
+                    _close_quietly(self.session)
+                    reason = f"{type(exc).__name__}: {exc}"
+                    self._log("·", "recover_failed", failures=self.failures, message=reason[:300])
+            lowered = reason.lower()
             # 只有鉴权失败才提示去查 Key；限流等其他错误不要带上这句
             if "401" in lowered or "auth" in lowered or "apikey" in lowered:
-                message += "\n" + KEY_HINT
-            self.push({"type": "error", "message": message})
-            self.session.close()  # 浏览器下一包音频会发送失败，页面显示「连接已断开」，而不是一直停在思考中
+                reason += "\n" + KEY_HINT
+            self.push({"type": "error", "message": f"连接中断，重连也没有成功：{reason}"})
+            self.ending = True
+            self.push({"type": "hangup"})  # 页面播完已有的语音再断开，显示「通话已结束」
 
-    def _events(self):
-        """读服务端事件。请求类错误（invalid_request_error）SDK 会抛出但不断开连接，处理后接着读。"""
+    def _reset_turn_state(self) -> None:
+        """跟着实时会话走的状态。会话一换（重连）就从头开始：旧会话里的计数、待确认、待播完的工具都作废。"""
+        self.user_turn = 0  # 用户说完、进了对话历史的句数，用来判断两次调用之间用户有没有说过话
+        self.response_turn = 0  # 当前这次回答开始生成时的 user_turn，即模型生成它时看到了几句用户的话
+        # 待确认的调用：(工具名, 参数) → 提出时的 response_turn。按调用分开记，签出和报修、不同类别的报修同时提出时互不覆盖
+        self.pending: dict[tuple[str, str], int] = {}
+        self.last_call: tuple[str, dict[str, Any]] | None = None  # 这次用户开口后最近一次工具调用 (工具名, 参数)
+        self.repeats = 0  # last_call 连续出现的次数；到 REPEAT_LIMIT 就不再 response.create
+        self.owe_reply = False  # 用户的话在我们手动发起的 response 进行中被判停，服务端没自动回答，要补一次
+        self.response_open = 0  # 已收到 response.created、还没收到 response.done 的个数
+        self.create_inflight = False  # 已发出 response.create，服务端还没确认
+        # 带工具的回复要等页面播完才执行：(编号, 工具调用, 这段是否出过声音)。生成比播放快，按生成完执行会「话没说到、设备先动」
+        self.awaiting: tuple[int, list[dict[str, Any]], bool] | None = None
+
+    def _events(self, session):
+        """读服务端事件。请求类错误（invalid_request_error）SDK 会抛出，处理后接着读；会话因此关闭时由 _recover 重连。"""
         while True:
             try:
-                yield from self.session.events()
+                yield from session.events()
                 return
             except DashScopeError as exc:
-                error = (exc.body if isinstance(exc.body, dict) else {}).get("error") or {}
                 self._log("←", "_sdk_error", **sdk_error_fields(exc.body))
-                if error.get("type") != "invalid_request_error":
-                    raise
-                if error.get("param") == "input_audio_buffer.speech_stopped":
-                    # 我们手动发起的 response 还没说完时用户又说了一句：这句已经进了历史，但服务端没自动回答
-                    self.owe_reply = True
-                    self._answer_if_owed()  # 当前 response 已经结束时，不会再有 response.done 来触发补答
-                else:
-                    self.push({"type": "error", "message": json.dumps(error, ensure_ascii=False)})
+                action, message = classify_error((exc.body if isinstance(exc.body, dict) else {}).get("error") or {})
+                if action == "fatal":
+                    raise  # 交给 _read_events → _recover 重连
+                if message:
+                    self.push({"type": "error", "message": message})
+                if action == "retry_turn":
+                    with self.lock:
+                        self.owe_reply = True
+                        self._answer_if_owed()  # 当前 response 已经结束时，不会再有 response.done 来触发补答
+
+    def on_played(self, seq: int) -> None:
+        """页面报告第 seq 段回复已播完：这时才执行它带的工具，再请求下一轮。被打断作废或对不上编号的报告忽略。"""
+        with self.lock:
+            self._log("←", "played", id=seq)
+            if self.awaiting is None or self.awaiting[0] != seq:
+                return
+            _, calls, spoke = self.awaiting
+            self.awaiting = None
+            self._run_tools(calls)
+            if self.ending and spoke:  # 调 end_call 的同时已经道过别，不再多说一轮
+                self.push({"type": "hangup"})
+                return
+            if self.repeats >= REPEAT_LIMIT and not self.ending and not self.owe_reply:
+                # 工具结果已回填，但不再请求下一轮，避免同一个调用一直重复停不下来
+                self.push({"type": "assistant_done", "final": True})
+            else:
+                self._respond()  # 带着工具结果再说一轮
 
     def _respond(self) -> None:
         self.owe_reply = False  # 新的 response 会带上历史里所有用户的话
@@ -285,8 +376,13 @@ async def main(open_browser: bool) -> None:
             return
         try:
             async for message in ws:
-                if isinstance(message, bytes):
-                    await asyncio.to_thread(demo.session.append_audio, message)
+                try:
+                    if isinstance(message, bytes):
+                        await asyncio.to_thread(demo.session.append_audio, message)
+                    elif (m := json.loads(message)).get("type") == "played":
+                        await asyncio.to_thread(demo.on_played, m["id"])
+                except Exception as exc:  # 单条消息出错不结束通话：重连期间的音频丢掉即可，会话真断了由读事件那边重连
+                    await asyncio.to_thread(demo._log, "·", "page_message_error", name=type(exc).__name__, message=str(exc)[:300])
         finally:
             await asyncio.to_thread(demo.close)
 

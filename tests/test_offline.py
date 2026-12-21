@@ -4,6 +4,7 @@ import base64
 import copy
 import json
 import queue
+import threading
 from pathlib import Path
 
 from voice_s2s_lab.audio import CHUNK_BYTES, chunks, ms_after
@@ -14,7 +15,7 @@ from voice_s2s_lab.trace import _redact, print_timeline
 from voice_s2s_lab.synth import tts_input
 from voice_s2s_lab.room import INITIAL_STATE, TOOL_NAMES, Room, apply_changes, parse_args
 from voice_s2s_lab.demo import REPEAT_LIMIT as DEMO_REPEAT_LIMIT
-from voice_s2s_lab.demo import DemoSession
+from voice_s2s_lab.demo import MAX_RECOVER, DemoSession, classify_error
 from voice_s2s_lab.e0_cascade import MAX_ROUNDS as E0_MAX_ROUNDS
 from voice_s2s_lab.e0_cascade import CascadeRunner
 from voice_s2s_lab.e1_omni import MAX_ROUNDS as E1_MAX_ROUNDS
@@ -344,12 +345,16 @@ def test_omni_still_requests_the_spoken_followup_under_the_cap(monkeypatch):
 
 
 class _FakeRealtime:
-    def __init__(self, events):
+    def __init__(self, events, on_end=None):
         self._events = events
+        self.on_end = on_end  # 事件读完时调用；不设就相当于服务端意外关了会话
         self.responses = 0
+        self.closed = False
 
     def events(self):
         yield from self._events
+        if self.on_end:
+            self.on_end()
 
     def create_response(self):
         self.responses += 1
@@ -357,25 +362,36 @@ class _FakeRealtime:
     def create_item(self, item):
         pass
 
+    def close(self):
+        self.closed = True
 
-def _demo(events):
+
+def _demo(events, played=True, drop=False):
+    """played=True 时模拟页面：收到 await_playout 立刻回报播完（相当于没有排队的语音）。
+    drop=False 时事件读完就当用户挂断了；drop=True 时当作服务端意外关了会话，会触发重连（新会话不再有事件）。"""
     demo = DemoSession.__new__(DemoSession)
     demo.room = Room()
-    demo.session = _FakeRealtime(events)
+    demo.session = _FakeRealtime(events, on_end=None if drop else lambda: setattr(demo, "closed", True))
+    demo.connect_session = lambda: _FakeRealtime([])
+    demo.reopened = []
+    demo._open = lambda: demo.reopened.append(demo.session)  # 不起读事件线程，只记下打开了哪个新会话
+    demo.closed = False
+    demo.failures = 0
     demo.ending = False
-    demo.user_turn = 0
-    demo.response_turn = 0
-    demo.pending = {}
-    demo.last_call = None
-    demo.repeats = 0
-    demo.owe_reply = False
-    demo.response_open = 0
-    demo.create_inflight = False
+    demo.playout_seq = 0
+    demo.lock = threading.RLock()
+    demo._reset_turn_state()
     demo.log = None
     demo.speech_stopped_at = None
     demo.first_audio_sent = False
     demo.pushed = []
-    demo.push = demo.pushed.append
+
+    def push(message):
+        demo.pushed.append(message)
+        if played and isinstance(message, dict) and message.get("type") == "await_playout":
+            demo.on_played(message["id"])
+
+    demo.push = push
     return demo
 
 
@@ -399,7 +415,7 @@ def test_demo_stops_when_the_same_call_repeats():
     events += _demo_tool(DEMO_REPEAT_LIMIT)
     events.append({"type": "response.done"})
     demo = _demo(events)
-    demo._read_events()
+    demo._read_events(demo.session)
     # 同样的开灯连调 5 次：前 4 次会再请求；新的一句重置后，再开灯又请求一次
     assert DEMO_REPEAT_LIMIT == 5
     assert demo.session.responses == DEMO_REPEAT_LIMIT
@@ -413,7 +429,7 @@ def test_demo_does_not_limit_a_long_chain_of_different_calls():
     for i in range(12):
         events += _demo_tool(i, json.dumps({"level": i}), "set_volume")
     demo = _demo(events)
-    demo._read_events()
+    demo._read_events(demo.session)
     assert demo.session.responses == 12
     assert {"type": "assistant_done", "final": True} not in demo.pushed
     assert demo.room.state["volume"] == 11
@@ -438,7 +454,7 @@ _SPEECH = {"type": "input_audio_buffer.committed"}  # 用户说完一句、进�
 def test_demo_does_not_let_the_model_confirm_itself_in_one_answer():
     # 用户说一句「电视坏了报修」，模型在同一次回答里连调两次：都不执行
     demo = _demo([_SPEECH, *_demo_report(1), *_demo_report(2)])
-    demo._read_events()
+    demo._read_events(demo.session)
     assert demo.room.state["issues"] == []
     tools = [m for m in demo.pushed if isinstance(m, dict) and m.get("type") == "tool"]
     assert [m["result"].get("need_confirm") for m in tools] == [True, True]
@@ -447,7 +463,7 @@ def test_demo_does_not_let_the_model_confirm_itself_in_one_answer():
 
 def test_demo_runs_a_risky_tool_after_the_user_confirms():
     demo = _demo([_SPEECH, *_demo_report(1), _SPEECH, *_demo_report(2)])
-    demo._read_events()
+    demo._read_events(demo.session)
     assert demo.room.state["issues"] == ["device"]
 
 
@@ -464,7 +480,7 @@ def test_demo_confirms_check_out_and_report_raised_together():
 
     demo = _demo([_SPEECH, *both(1), _SPEECH, *both(2)])
     demo.room.state["checked_in"] = True
-    demo._read_events()
+    demo._read_events(demo.session)
     assert demo.room.state["checked_in"] is False
     assert demo.room.state["issues"] == ["other"]
 
@@ -481,21 +497,21 @@ def test_demo_confirms_repeated_reports_in_one_go():
 
     for categories in (["device", "device"], ["screen", "device"]):
         demo = _demo([_SPEECH, *reports(1, categories), _SPEECH, *reports(2, categories)])
-        demo._read_events()
+        demo._read_events(demo.session)
         assert demo.room.state["issues"] == categories
 
 
 def test_demo_needs_a_new_confirmation_for_a_later_report():
     # 确认过的报修，用户又说了一句之后再报，要重新确认
     demo = _demo([_SPEECH, *_demo_report(1), _SPEECH, *_demo_report(2), _SPEECH, *_demo_report(3)])
-    demo._read_events()
+    demo._read_events(demo.session)
     assert demo.room.state["issues"] == ["device"]
 
 
 def test_demo_drops_a_pending_confirmation_when_the_user_moves_on():
     # 问确认后用户说了别的（又一句话），再调报修时要重新确认
     demo = _demo([_SPEECH, *_demo_report(1), _SPEECH, _SPEECH, *_demo_report(2)])
-    demo._read_events()
+    demo._read_events(demo.session)
     assert demo.room.state["issues"] == []
 
 
@@ -503,14 +519,45 @@ def test_demo_ignores_a_repeat_from_an_answer_that_started_before_the_user_spoke
     # 我们带着 need_confirm 发起的回答先开始，用户的话后进历史；这次回答里再调报修不算确认
     first, second = _demo_report(1), _demo_report(2)
     demo = _demo([_SPEECH, *first, second[0], _SPEECH, *second[1:]])
-    demo._read_events()
+    demo._read_events(demo.session)
     assert demo.room.state["issues"] == []
 
 
 def test_demo_asks_again_when_the_confirmed_arguments_differ():
     demo = _demo([_SPEECH, *_demo_report(1, "device"), _SPEECH, *_demo_report(2, "network")])
-    demo._read_events()
+    demo._read_events(demo.session)
     assert demo.room.state["issues"] == []
+
+
+def test_demo_runs_tools_only_after_the_page_reports_playout():
+    # 2026-12-22 实测：生成比播放快，按生成完执行时「话还没说到，电视先开了」
+    demo = _demo([{"type": "response.audio.delta", "delta": "AAAA"}, *_demo_tool(1)], played=False)
+    demo._read_events(demo.session)
+    assert demo.room.state["light_on"] is False  # 页面还在播：不执行，也不请求下一轮
+    assert demo.session.responses == 0
+    assert {"type": "await_playout", "id": 1} in demo.pushed
+    demo.on_played(1)
+    assert demo.room.state["light_on"] is True
+    assert demo.session.responses == 1
+
+
+def test_demo_drops_tools_when_the_user_interrupts_before_playout():
+    demo = _demo([*_demo_tool(1), {"type": "input_audio_buffer.speech_started"}], played=False)
+    demo._read_events(demo.session)
+    demo.on_played(1)  # 打断后页面那边迟到的回报
+    assert demo.room.state["light_on"] is False
+    assert demo.session.responses == 0
+
+
+def test_demo_ignores_a_playout_report_for_another_reply():
+    demo = _demo(_demo_tool(1), played=False)
+    demo._read_events(demo.session)
+    demo.on_played(2)
+    assert demo.room.state["light_on"] is False
+    demo.on_played(1)
+    demo.on_played(1)  # 重复的回报只执行一次
+    assert demo.room.state["light_on"] is True
+    assert demo.session.responses == 1
 
 
 def test_demo_skips_tools_of_a_cancelled_response():
@@ -537,7 +584,7 @@ def test_demo_skips_tools_of_a_cancelled_response():
         },
         {"type": "response.done", "response": {"status": "completed"}},
     ])
-    demo._read_events()
+    demo._read_events(demo.session)
     assert demo.room.state["light_on"] is False  # 被打断的开灯没有执行
     assert demo.room.state["volume"] == 40  # 之后服务端自动回答的那一轮照常执行
     assert demo.session.responses == 1
@@ -559,6 +606,7 @@ def test_demo_answers_when_the_server_drops_a_turn_after_the_response_ended():
     def events():
         nonlocal raised
         if raised:
+            demo.closed = True  # 读完即用户挂断，不触发重连
             return
         yield from demo.session._events
         raised = True
@@ -568,7 +616,7 @@ def test_demo_answers_when_the_server_drops_a_turn_after_the_response_ended():
         )
 
     demo.session.events = events
-    demo._read_events()
+    demo._read_events(demo.session)
     assert demo.session.responses == 1  # 上一轮已经结束，错误到来后立刻补答
     assert not any(isinstance(m, dict) and m.get("type") == "error" for m in demo.pushed)
 
@@ -585,10 +633,99 @@ def test_demo_still_answers_an_owed_turn_when_the_followup_is_cancelled():
         {"type": "response.done", "response": {"status": "cancelled"}},
     ])
     demo.owe_reply = True
-    demo._read_events()
+    demo._read_events(demo.session)
     assert demo.room.state["light_on"] is False
     assert demo.session.responses == 1
     assert not any(isinstance(m, dict) and m.get("type") == "error" for m in demo.pushed)
+
+
+def _errors(demo):
+    return [m["message"] for m in demo.pushed if isinstance(m, dict) and m.get("type") == "error"]
+
+
+def test_classify_error_keeps_provider_codes_in_one_place():
+    assert classify_error({"type": "invalid_request_error", "param": "input_audio_buffer.speech_stopped"}) == (
+        "retry_turn", None)
+    action, message = classify_error({"type": "invalid_request_error", "code": "data_inspection_failed"})
+    assert action == "notify" and "内容安全审核" in message
+    assert classify_error({"type": "server_error"})[0] == "fatal"
+
+
+def test_demo_reconnects_when_the_session_drops_and_keeps_the_room():
+    # 2026-12-22 实测：内容审核拦下一句话后会话被关，原来整个通话直接断掉
+    from dashscope.errors import DashScopeError
+
+    demo = _demo(_demo_tool(1), drop=True)
+    first = demo.session
+    raised = False
+
+    def events():
+        nonlocal raised
+        if raised:  # 按 20261222-021003 的日志：审核报错后再读，SDK 抛一个字段全空的连接错误
+            raise DashScopeError("realtime connection closed before response.done", body={"error": {"type": None}})
+        yield from first._events
+        raised = True
+        raise DashScopeError("blocked", body={"error": {"type": "invalid_request_error", "code": "data_inspection_failed"}})
+
+    first.events = events
+    demo._read_events(demo.session)
+    assert demo.room.state["light_on"] is True  # 设备状态保留
+    assert first.closed and demo.session is not first and demo.reopened == [demo.session]
+    assert any("内容安全审核" in m for m in _errors(demo)) and any("重新连上" in m for m in _errors(demo))
+    assert {"type": "hangup"} not in demo.pushed
+    # 2026-12-22 实测：被中断的那次回答等不到结束，页面一直停在「思考中」
+    assert {"type": "assistant_done", "final": True} in demo.pushed
+
+
+def test_demo_retries_when_reconnecting_fails_once():
+    demo = _demo([], drop=True)
+    attempts = []
+
+    def flaky():
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise ConnectionError("网络抖了一下")
+        return _FakeRealtime([])
+
+    demo.connect_session = flaky
+    demo._read_events(demo.session)
+    assert len(attempts) == 2 and len(demo.reopened) == 1
+    assert {"type": "hangup"} not in demo.pushed
+
+
+def test_demo_hangs_up_when_new_sessions_keep_dropping():
+    # 连上后又马上断（比如会话配置被拒）也计入失败；正常答完一轮才清零
+    demo = _demo([], drop=True)
+    for _ in range(MAX_RECOVER + 1):
+        demo._read_events(demo.session)  # 每个新会话一读就断
+    assert len(demo.reopened) == MAX_RECOVER
+    assert {"type": "hangup"} in demo.pushed and demo.ending
+
+
+def test_demo_recovers_from_its_own_bug_instead_of_ending_the_call():
+    demo = _demo([{"type": "response.audio.delta", "delta": "不是 base64"}], drop=True)
+    demo._read_events(demo.session)
+    assert demo.reopened and {"type": "hangup"} not in demo.pushed
+
+
+def test_demo_hangs_up_with_a_reason_when_reconnecting_keeps_failing():
+    demo = _demo([], drop=True)
+
+    def refuse():
+        raise RuntimeError("401 Unauthorized")
+
+    demo.connect_session = refuse
+    for _ in range(3):
+        demo._recover(demo.session, "实时会话被服务端关闭")
+    assert {"type": "hangup"} in demo.pushed
+    assert any("401" in m and "DASHSCOPE_API_KEY" in m for m in _errors(demo))
+
+
+def test_demo_does_not_reconnect_after_the_page_hangs_up():
+    demo = _demo([], drop=True)
+    demo.closed = True
+    demo._read_events(demo.session)
+    assert demo.reopened == [] and _errors(demo) == []
 
 
 def test_demo_log_records_a_dropped_turn(tmp_path):
@@ -623,6 +760,7 @@ def test_demo_log_records_a_dropped_turn(tmp_path):
     def events():
         nonlocal raised
         if raised:
+            demo.closed = True  # 读完即用户挂断，不触发重连
             return
         yield from demo.session._events
         raised = True
@@ -636,7 +774,7 @@ def test_demo_log_records_a_dropped_turn(tmp_path):
         )
 
     demo.session.events = events
-    demo._read_events()
+    demo._read_events(demo.session)
     demo.log.close()
     rows = [json.loads(line) for line in (tmp_path / "session.jsonl").read_text(encoding="utf-8").splitlines()]
     assert not any(row["type"] == "response.audio.delta" for row in rows)
