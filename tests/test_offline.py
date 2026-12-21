@@ -365,7 +365,7 @@ def _demo(events):
     demo.ending = False
     demo.user_turn = 0
     demo.response_turn = 0
-    demo.pending = None
+    demo.pending = {}
     demo.last_call = None
     demo.repeats = 0
     demo.owe_reply = False
@@ -447,6 +447,47 @@ def test_demo_does_not_let_the_model_confirm_itself_in_one_answer():
 
 def test_demo_runs_a_risky_tool_after_the_user_confirms():
     demo = _demo([_SPEECH, *_demo_report(1), _SPEECH, *_demo_report(2)])
+    demo._read_events()
+    assert demo.room.state["issues"] == ["device"]
+
+
+def test_demo_confirms_check_out_and_report_raised_together():
+    # 2026-12-21 实测：模型在同一次回答里同时调签出和报修，只记一个待确认时两者互相覆盖，永远确认不了
+    def both(i):
+        return [
+            {"type": "response.created"},
+            {"type": "response.function_call_arguments.done", "name": "check_out", "arguments": "{}", "call_id": f"o{i}"},
+            {"type": "response.function_call_arguments.done", "name": "report_issue",
+             "arguments": '{"category": "other"}', "call_id": f"r{i}"},
+            {"type": "response.done"},
+        ]
+
+    demo = _demo([_SPEECH, *both(1), _SPEECH, *both(2)])
+    demo.room.state["checked_in"] = True
+    demo._read_events()
+    assert demo.room.state["checked_in"] is False
+    assert demo.room.state["issues"] == ["other"]
+
+
+def test_demo_confirms_repeated_reports_in_one_go():
+    # 2026-12-22 实测：电视、空调各报一次修，类别都是 device；一次确认应两条都提交。另测不同类别同时提出
+    def reports(i, categories):
+        return [
+            {"type": "response.created"},
+            *[{"type": "response.function_call_arguments.done", "name": "report_issue",
+               "arguments": json.dumps({"category": c}), "call_id": f"r{i}{k}"} for k, c in enumerate(categories)],
+            {"type": "response.done"},
+        ]
+
+    for categories in (["device", "device"], ["screen", "device"]):
+        demo = _demo([_SPEECH, *reports(1, categories), _SPEECH, *reports(2, categories)])
+        demo._read_events()
+        assert demo.room.state["issues"] == categories
+
+
+def test_demo_needs_a_new_confirmation_for_a_later_report():
+    # 确认过的报修，用户又说了一句之后再报，要重新确认
+    demo = _demo([_SPEECH, *_demo_report(1), _SPEECH, *_demo_report(2), _SPEECH, *_demo_report(3)])
     demo._read_events()
     assert demo.room.state["issues"] == ["device"]
 

@@ -51,8 +51,9 @@ CONFIRM_TOOLS = ("check_out", "report_issue")
 NEED_CONFIRM = {
     "ok": False,
     "need_confirm": True,
-    "message": "还没执行。这是重要操作，需要二次确认：请先告诉用户需要二次确认（即使之前问过，用户也知道不是在重复），"
-    "再复述要做的事并询问是否确认；用户同意后再用同样的参数调用一次。其他操作不受影响，照常执行。",
+    "message": "还没执行。这是重要操作，需要二次确认：请告诉用户需要二次确认，再复述要做的事并询问是否确认；"
+    "用户同意后再用同样的参数调用一次。以后遇到签出、报修也直接调用工具，确认由系统发起，调用前不要自己先问。"
+    "其他操作不受影响，照常执行。",
 }
 
 # 不限总步数（「把功能都过一遍」很长但正常，用户开口也能随时打断）；只防死循环：同一工具同样参数连续调这么多次就不再请求
@@ -90,7 +91,8 @@ class DemoSession:
         self.ending = False  # 模型已调用 end_call，等道别那一轮说完就挂断
         self.user_turn = 0  # 用户说完、进了对话历史的句数，用来判断两次调用之间用户有没有说过话
         self.response_turn = 0  # 当前这次回答开始生成时的 user_turn，即模型生成它时看到了几句用户的话
-        self.pending: tuple[str, dict[str, Any], int] | None = None  # 待确认的 (工具名, 参数, 提出时的 response_turn)
+        # 待确认的调用：(工具名, 参数) → 提出时的 response_turn。按调用分开记，签出和报修、不同类别的报修同时提出时互不覆盖
+        self.pending: dict[tuple[str, str], int] = {}
         self.last_call: tuple[str, dict[str, Any]] | None = None  # 这次用户开口后最近一次工具调用 (工具名, 参数)
         self.repeats = 0  # last_call 连续出现的次数；到 REPEAT_LIMIT 就不再 response.create
         self.owe_reply = False  # 用户的话在我们手动发起的 response 进行中被判停，服务端没自动回答，要补一次
@@ -260,10 +262,11 @@ class DemoSession:
 
     def _confirmed(self, name: str, args: dict[str, Any]) -> bool:
         """上一句话里提出、看到下一句用户的话后同名同参再调才放行；否则记为待确认（用户中间说了别的，旧的自然作废）。"""
-        if self.pending == (name, args, self.response_turn - 1):
-            self.pending = None
+        key = (name, json.dumps(args, sort_keys=True, ensure_ascii=False))
+        if self.pending.get(key) == self.response_turn - 1:
+            # 不删：这次回答里同样的调用一起放行（比如电视、空调各报一次 device）；用户再说一句后自然失效
             return True
-        self.pending = (name, args, self.response_turn)
+        self.pending[key] = self.response_turn
         return False
 
 
