@@ -13,6 +13,7 @@ from voice_s2s_lab.pricing import USD_TO_CNY, cascade_cost, realtime_cost
 from voice_s2s_lab.trace import _redact, print_timeline
 from voice_s2s_lab.synth import tts_input
 from voice_s2s_lab.room import INITIAL_STATE, TOOL_NAMES, Room, apply_changes, parse_args
+from voice_s2s_lab.demo import REPEAT_LIMIT as DEMO_REPEAT_LIMIT
 from voice_s2s_lab.demo import DemoSession
 from voice_s2s_lab.e0_cascade import MAX_ROUNDS as E0_MAX_ROUNDS
 from voice_s2s_lab.e0_cascade import CascadeRunner
@@ -362,7 +363,11 @@ def _demo(events):
     demo.room = Room()
     demo.session = _FakeRealtime(events)
     demo.ending = False
-    demo.rounds = 0
+    demo.user_turn = 0
+    demo.response_turn = 0
+    demo.pending = None
+    demo.last_call = None
+    demo.repeats = 0
     demo.owe_reply = False
     demo.response_open = 0
     demo.create_inflight = False
@@ -374,31 +379,97 @@ def _demo(events):
     return demo
 
 
-def _demo_tool(i):
+def _demo_tool(i, arguments='{"on": true}', name="set_light"):
     return [
         {
             "type": "response.function_call_arguments.done",
-            "name": "set_light",
-            "arguments": '{"on": true}',
+            "name": name,
+            "arguments": arguments,
             "call_id": f"c{i}",
         },
         {"type": "response.done"},
     ]
 
 
-def test_demo_does_not_request_a_response_past_max_rounds():
+def test_demo_stops_when_the_same_call_repeats():
     events = []
-    for i in range(E1_MAX_ROUNDS):
+    for i in range(DEMO_REPEAT_LIMIT):
         events += _demo_tool(i)
     events.append({"type": "input_audio_buffer.speech_started"})
-    events += _demo_tool(E1_MAX_ROUNDS)
+    events += _demo_tool(DEMO_REPEAT_LIMIT)
     events.append({"type": "response.done"})
     demo = _demo(events)
     demo._read_events()
-    # 前 5 次生成里，只有前 4 次会再请求；新的一句重置后，第 6 次工具调用再请求一次
-    assert demo.session.responses == E1_MAX_ROUNDS
+    # 同样的开灯连调 5 次：前 4 次会再请求；新的一句重置后，再开灯又请求一次
+    assert DEMO_REPEAT_LIMIT == 5
+    assert demo.session.responses == DEMO_REPEAT_LIMIT
     assert {"type": "assistant_done", "final": True} in demo.pushed
     assert not any(isinstance(m, dict) and m.get("type") == "error" for m in demo.pushed)
+
+
+def test_demo_does_not_limit_a_long_chain_of_different_calls():
+    # 「把功能都过一遍」：12 次各不相同的调用（含同一工具换参数），每次都继续请求，不会中途停下
+    events = []
+    for i in range(12):
+        events += _demo_tool(i, json.dumps({"level": i}), "set_volume")
+    demo = _demo(events)
+    demo._read_events()
+    assert demo.session.responses == 12
+    assert {"type": "assistant_done", "final": True} not in demo.pushed
+    assert demo.room.state["volume"] == 11
+
+
+def _demo_report(i, category="device"):
+    return [
+        {"type": "response.created"},
+        {
+            "type": "response.function_call_arguments.done",
+            "name": "report_issue",
+            "arguments": json.dumps({"category": category}),
+            "call_id": f"r{i}",
+        },
+        {"type": "response.done"},
+    ]
+
+
+_SPEECH = {"type": "input_audio_buffer.committed"}  # 用户说完一句、进了对话历史
+
+
+def test_demo_does_not_let_the_model_confirm_itself_in_one_answer():
+    # 用户说一句「电视坏了报修」，模型在同一次回答里连调两次：都不执行
+    demo = _demo([_SPEECH, *_demo_report(1), *_demo_report(2)])
+    demo._read_events()
+    assert demo.room.state["issues"] == []
+    tools = [m for m in demo.pushed if isinstance(m, dict) and m.get("type") == "tool"]
+    assert [m["result"].get("need_confirm") for m in tools] == [True, True]
+    assert demo.session.responses == 2  # 带着 need_confirm 让模型去问用户
+
+
+def test_demo_runs_a_risky_tool_after_the_user_confirms():
+    demo = _demo([_SPEECH, *_demo_report(1), _SPEECH, *_demo_report(2)])
+    demo._read_events()
+    assert demo.room.state["issues"] == ["device"]
+
+
+def test_demo_drops_a_pending_confirmation_when_the_user_moves_on():
+    # 问确认后用户说了别的（又一句话），再调报修时要重新确认
+    demo = _demo([_SPEECH, *_demo_report(1), _SPEECH, _SPEECH, *_demo_report(2)])
+    demo._read_events()
+    assert demo.room.state["issues"] == []
+
+
+def test_demo_ignores_a_repeat_from_an_answer_that_started_before_the_user_spoke():
+    # 我们带着 need_confirm 发起的回答先开始，用户的话后进历史；这次回答里再调报修不算确认
+    first, second = _demo_report(1), _demo_report(2)
+    demo = _demo([_SPEECH, *first, second[0], _SPEECH, *second[1:]])
+    demo._read_events()
+    assert demo.room.state["issues"] == []
+
+
+def test_demo_asks_again_when_the_confirmed_arguments_differ():
+    demo = _demo([_SPEECH, *_demo_report(1, "device"), _SPEECH, *_demo_report(2, "network")])
+    demo._read_events()
+    assert demo.room.state["issues"] == []
 
 
 def test_demo_skips_tools_of_a_cancelled_response():

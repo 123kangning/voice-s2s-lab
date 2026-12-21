@@ -2,9 +2,11 @@
 
   uv run python -m voice_s2s_lab.demo        # 会自动打开 http://localhost:8765；加 --no-open 则不打开
 
-工具、系统提示词、会议室状态都复用实验代码（room.py、e1_omni 的会话配置），区别有两处：
+工具、系统提示词、会议室状态都复用实验代码（room.py、e1_omni 的会话配置），区别有四处：
 1. 开启服务端自动判停（像打电话），评测时是关掉的。所以这里看到的时延多了判停等待，不能和评测数据直接比。
 2. 多一个 end_call 工具和一句提示词，用户说「挂了 / 再见」时模型道别后挂断。评测的工具和提示词不变。
+3. 签出、报修要二次确认：第一次调用不执行，等用户下一句话之后同名同参再调一次才执行。评测里不确认。
+4. 不限连续生成次数（评测是 5 次），只在同一工具同样参数连续调用 5 次时停下，演示「把功能都过一遍」时不会中途停下。
 
 浏览器 ←→ 本服务（WebSocket）：上行是 16kHz PCM 二进制帧；下行是 24kHz PCM 二进制帧（回复语音）和 JSON 消息
 （state / user / speech_stopped / assistant_delta / assistant_done / tool / interrupt / latency / hangup / error）。
@@ -30,7 +32,7 @@ from websockets.http11 import Request, Response
 
 from voice_s2s_lab.config import dashscope_client, dashscope_config
 from voice_s2s_lab.demo_log import SessionLog, sdk_error_fields
-from voice_s2s_lab.e1_omni import MAX_ROUNDS, OmniRunner
+from voice_s2s_lab.e1_omni import OmniRunner
 from voice_s2s_lab.room import Room, parse_args
 
 END_CALL = {
@@ -42,6 +44,19 @@ END_CALL = {
     },
 }
 END_CALL_PROMPT = "\n用户表示要结束通话（比如挂了吧、再见、没事了）时，调用 end_call，调用后会让你说一句简短的道别。"
+
+# 只能语音交互，确认也靠语音：代码要求两次调用之间隔着一句用户的话，模型没法在同一次回答里自己确认自己。
+# 规则只在代码里，提示词不提：提前告诉模型「有重要操作」会让它对整个请求都变谨慎，说明等它真调到时由工具结果给。
+CONFIRM_TOOLS = ("check_out", "report_issue")
+NEED_CONFIRM = {
+    "ok": False,
+    "need_confirm": True,
+    "message": "还没执行。这是重要操作，需要二次确认：请先告诉用户需要二次确认（即使之前问过，用户也知道不是在重复），"
+    "再复述要做的事并询问是否确认；用户同意后再用同样的参数调用一次。其他操作不受影响，照常执行。",
+}
+
+# 不限总步数（「把功能都过一遍」很长但正常，用户开口也能随时打断）；只防死循环：同一工具同样参数连续调这么多次就不再请求
+REPEAT_LIMIT = 5
 
 PORT = 8765
 PAGE = Path(__file__).with_name("demo.html")
@@ -73,7 +88,11 @@ class DemoSession:
         config["instructions"] += END_CALL_PROMPT
         self.config = config
         self.ending = False  # 模型已调用 end_call，等道别那一轮说完就挂断
-        self.rounds = 0  # 这次用户开口后模型已生成几次；到上限就不再 response.create
+        self.user_turn = 0  # 用户说完、进了对话历史的句数，用来判断两次调用之间用户有没有说过话
+        self.response_turn = 0  # 当前这次回答开始生成时的 user_turn，即模型生成它时看到了几句用户的话
+        self.pending: tuple[str, dict[str, Any], int] | None = None  # 待确认的 (工具名, 参数, 提出时的 response_turn)
+        self.last_call: tuple[str, dict[str, Any]] | None = None  # 这次用户开口后最近一次工具调用 (工具名, 参数)
+        self.repeats = 0  # last_call 连续出现的次数；到 REPEAT_LIMIT 就不再 response.create
         self.owe_reply = False  # 用户的话在我们手动发起的 response 进行中被判停，服务端没自动回答，要补一次
         self.response_open = 0  # 已收到 response.created、还没收到 response.done 的个数
         self.create_inflight = False  # 已发出 response.create，服务端还没确认
@@ -114,7 +133,7 @@ class DemoSession:
                     self.log.server(event)
                 kind = event.get("type")
                 if kind == "input_audio_buffer.speech_started":
-                    self.rounds = 0  # 新的一句，轮数重新算
+                    self.last_call, self.repeats = None, 0  # 新的一句，重复次数重新算
                     self.push({"type": "interrupt"})  # 用户开口：页面立刻停掉正在播的回复
                 elif kind == "input_audio_buffer.speech_stopped":
                     self.speech_stopped_at, self.first_audio_sent = time.monotonic(), False
@@ -131,7 +150,10 @@ class DemoSession:
                     self.push({"type": "assistant_delta", "text": event.get("delta", "")})
                 elif kind == "response.function_call_arguments.done":
                     calls.append(event)
+                elif kind == "input_audio_buffer.committed":
+                    self.user_turn += 1  # 用开口计数不行：我们发起的回答可能在用户开口后才开始、却看不到这句话
                 elif kind == "response.created":
+                    self.response_turn = self.user_turn
                     self.create_inflight = False
                     self.response_open += 1
                 elif kind == "response.done":
@@ -143,7 +165,6 @@ class DemoSession:
                         spoke = False
                         self._answer_if_owed()
                         continue
-                    self.rounds += 1
                     self.push({"type": "assistant_done"})
                     if self.ending:  # 道别那一轮说完了
                         self.push({"type": "hangup"})  # 页面等道别播完再断开
@@ -154,8 +175,8 @@ class DemoSession:
                         if self.ending and spoke:  # 调 end_call 的同时已经道过别，不再多说一轮
                             self.push({"type": "hangup"})
                             return
-                        if self.rounds >= MAX_ROUNDS and not self.ending and not self.owe_reply:
-                            # 工具结果已回填，但不再请求下一轮，避免一直调工具停不下来
+                        if self.repeats >= REPEAT_LIMIT and not self.ending and not self.owe_reply:
+                            # 工具结果已回填，但不再请求下一轮，避免同一个调用一直重复停不下来
                             self.push({"type": "assistant_done", "final": True})
                         else:
                             self._respond()  # 带着工具结果再说一轮
@@ -223,13 +244,27 @@ class DemoSession:
                 self.session.create_item({"type": "function_call_output", "call_id": call["call_id"], "output": '{"ok": true}'})
                 continue
             arguments = call.get("arguments") or "{}"
-            output = self.room.execute_json(call["name"], arguments)
+            current = (call["name"], parse_args(arguments))
+            self.repeats = self.repeats + 1 if current == self.last_call else 1
+            self.last_call = current
+            if call["name"] in CONFIRM_TOOLS and not self._confirmed(*current):
+                output = json.dumps(NEED_CONFIRM, ensure_ascii=False)
+            else:
+                output = self.room.execute_json(call["name"], arguments)
             result = json.loads(output)
             self._log("·", "tool", name=call["name"], ok=result.get("ok"), error=result.get("error"))
             self.push({"type": "tool", "name": call["name"], "args": parse_args(arguments),
                        "result": result, "ms": self._since_stop()})
             self.session.create_item({"type": "function_call_output", "call_id": call["call_id"], "output": output})
         self.push({"type": "state", "state": self.room.state})
+
+    def _confirmed(self, name: str, args: dict[str, Any]) -> bool:
+        """上一句话里提出、看到下一句用户的话后同名同参再调才放行；否则记为待确认（用户中间说了别的，旧的自然作废）。"""
+        if self.pending == (name, args, self.response_turn - 1):
+            self.pending = None
+            return True
+        self.pending = (name, args, self.response_turn)
+        return False
 
 
 async def main(open_browser: bool) -> None:

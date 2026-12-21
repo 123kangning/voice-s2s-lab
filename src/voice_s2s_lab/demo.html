@@ -624,7 +624,7 @@ const TOOL_TEXT = {
   report_issue: (a) => `报修：${ISSUE[a.category] || a.category}`,
   end_call: () => "挂断",
 };
-const toolText = (m) => (TOOL_TEXT[m.name] ? TOOL_TEXT[m.name](m.args || {}) : m.name) + (m.result?.ok === false ? "（失败）" : "");
+const toolText = (m) => (TOOL_TEXT[m.name] ? TOOL_TEXT[m.name](m.args || {}) : m.name) + (m.result?.need_confirm ? "（待确认）" : m.result?.ok === false ? "（失败）" : "");
 
 let turn = null;  // 当前这一轮：{ el, user, bot, calls, marks: [{kind, ms}], speakMs }
 function newTurn() {
