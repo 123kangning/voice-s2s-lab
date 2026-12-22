@@ -2,11 +2,13 @@
 
   uv run python -m voice_s2s_lab.demo        # 会自动打开 http://localhost:8765；加 --no-open 则不打开
 
-工具、系统提示词、会议室状态都复用实验代码（room.py、e1_omni 的会话配置），区别有四处：
+工具、系统提示词、会议室状态都复用实验代码（room.py、e1_omni 的会话配置），区别有五处：
 1. 开启服务端自动判停（像打电话），评测时是关掉的。所以这里看到的时延多了判停等待，不能和评测数据直接比。
 2. 多一个 end_call 工具和一句提示词，用户说「挂了 / 再见」时模型道别后挂断。评测的工具和提示词不变。
 3. 签出、报修要二次确认：第一次调用不执行，等用户下一句话之后同名同参再调一次才执行。评测里不确认。
 4. 不限连续生成次数（评测是 5 次），只在同一工具同样参数连续调用 5 次时停下，演示「把功能都过一遍」时不会中途停下。
+5. 电视从关到开要等 TV_ON_SECONDS 秒才生效、才把结果告诉模型，模拟真实电视的开机时间（本来就开着、或者关电视都不等）；
+   工具描述里要求模型先说一声再调用，免得用户以为卡住了。评测里立刻生效、描述不变。
 
 浏览器 ←→ 本服务（WebSocket）：上行是 16kHz PCM 二进制帧和 played 消息（某段回复播完了）；下行是 24kHz PCM 二进制帧
 （回复语音）和 JSON 消息（state / user / speech_stopped / assistant_delta / assistant_done / tool / interrupt / latency /
@@ -19,6 +21,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import copy
 import json
 import threading
 import time
@@ -61,6 +64,20 @@ NEED_CONFIRM = {
 REPEAT_LIMIT = 5
 MAX_RECOVER = 2  # 会话意外断开时连续重连的次数上限，超过就挂断
 
+TV_ON_SECONDS = 10  # 模拟真实电视从关到开的时间；等待期间用户照样可以说话、打断
+# 工具等电视真正打开才返回，期间模型不会说话，所以要它调用前先说一声。不说明原因、只写「先告诉用户」时，
+# 一句话里有多个动作就常常不说（2026-12-22 实测 5/10，这样写 10/10）
+TV_ON_HINT = (
+    "打开电视比较慢，要等电视真正打开才有结果，期间用户听不到任何声音，会以为卡住了。"
+    "所以打开电视时，必须先说一句话告诉用户正在打开电视、请稍等，再在同一次回答里调用本工具。"
+    "每次耗时不一样，不要说需要多长时间。"
+    "关闭电视很快，直接调用。"
+)
+# 结果只有 ok 时，模型会当成「指令已收到」，电视亮了还说「正在打开，请稍等」（2026-12-22 实测）
+TV_ON_DONE = "电视已经打开，不用再等。"
+TV_ALREADY_ON = "电视本来就开着，不用等。"
+TV_ON_CANCELLED = {"ok": False, "error": "电视还没打开完，用户就要求关闭，已取消打开"}
+
 PORT = 8765
 PAGE = Path(__file__).with_name("demo.html")
 THREE = Path(__file__).with_name("static") / "three"  # 页面 3D 场景用的 three.js，随仓库分发，不走 CDN
@@ -85,6 +102,19 @@ def classify_error(error: dict[str, Any]) -> tuple[Literal["retry_turn", "notify
         # 内容安全审核拦下了用户的话，之后会话不可用（2026-12-22 实测）
         return "notify", "这句话没通过服务商的内容安全审核。"
     return "notify", json.dumps(error, ensure_ascii=False)
+
+
+def _is_tv_on(call: dict[str, Any]) -> bool:
+    return call["name"] == "set_tv_power" and bool(parse_args(call.get("arguments") or "{}").get("on"))
+
+
+def _demo_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """评测工具加上 Demo 自己的：开电视的描述补一段说明，多一个 end_call。不改动评测共用的 TOOLS。"""
+    tools = copy.deepcopy(tools)
+    for tool in tools:
+        if tool["function"]["name"] == "set_tv_power":
+            tool["function"]["description"] += TV_ON_HINT
+    return [*tools, END_CALL]
 
 
 def _close_quietly(session) -> None:
@@ -117,11 +147,12 @@ class DemoSession:
         self.failures = 0  # 连续意外断开的次数；一轮对话正常完成就清零
         config = OmniRunner(client, cfg)._session_config()
         config.pop("turn_detection")  # 用服务端默认的自动判停
-        config["tools"] = [*config["tools"], END_CALL]
+        config["tools"] = _demo_tools(config["tools"])
         config["instructions"] += END_CALL_PROMPT
         self.config = config
         self.ending = False  # 模型已调用 end_call，等道别那一轮说完就挂断
         self.playout_seq = 0  # await_playout 的编号，跨会话递增，旧会话迟到的「播完了」对不上
+        self.tv_timer: threading.Timer | None = None  # 电视正在开机；是设备的状态，重连不影响
         self.lock = threading.RLock()  # 读事件线程和页面「播完了」消息都会改会话状态
         self._reset_turn_state()
         self.log: SessionLog | None = None
@@ -170,6 +201,7 @@ class DemoSession:
                     kind = event.get("type")
                     if kind == "input_audio_buffer.speech_started":
                         self.last_call, self.repeats = None, 0  # 新的一句，重复次数重新算
+                        self.user_talking = True
                         self.awaiting = None  # 还没播完的那段被打断，带的工具不执行，和被打断的回复同一规则
                         self.push({"type": "interrupt"})  # 用户开口：页面立刻停掉正在播的回复
                     elif kind == "input_audio_buffer.speech_stopped":
@@ -192,6 +224,7 @@ class DemoSession:
                     elif kind == "response.created":
                         self.response_turn = self.user_turn
                         self.create_inflight = False
+                        self.user_talking = False
                         self.response_open += 1
                     elif kind == "response.done":
                         self._note_response_closed()
@@ -265,8 +298,10 @@ class DemoSession:
         self.owe_reply = False  # 用户的话在我们手动发起的 response 进行中被判停，服务端没自动回答，要补一次
         self.response_open = 0  # 已收到 response.created、还没收到 response.done 的个数
         self.create_inflight = False  # 已发出 response.create，服务端还没确认
+        self.user_talking = False  # 用户已开口、服务端还没开始回答这句
         # 带工具的回复要等页面播完才执行：(编号, 工具调用, 这段是否出过声音)。生成比播放快，按生成完执行会「话没说到、设备先动」
         self.awaiting: tuple[int, list[dict[str, Any]], bool] | None = None
+        self.tv_waiting: list[dict[str, Any]] = []  # 等电视开机完成才回填结果的调用
 
     def _events(self, session):
         """读服务端事件。请求类错误（invalid_request_error）SDK 会抛出，处理后接着读；会话因此关闭时由 _recover 重连。"""
@@ -295,14 +330,53 @@ class DemoSession:
             _, calls, spoke = self.awaiting
             self.awaiting = None
             self._run_tools(calls)
-            if self.ending and spoke:  # 调 end_call 的同时已经道过别，不再多说一轮
-                self.push({"type": "hangup"})
+            if not any(call in self.tv_waiting for call in calls):
+                self._after_tools(spoke)
+            elif self.tv_timer is None:  # 用定时器等，不占锁也不堵麦克风上行；已经在开机就跟着一起等，不重新计时
+                self._log("·", "tv_turning_on", seconds=TV_ON_SECONDS)
+                self.tv_timer = threading.Timer(TV_ON_SECONDS, self._on_tv_ready, (spoke,))
+                self.tv_timer.daemon = True
+                self.tv_timer.start()
+
+    def _on_tv_ready(self, spoke: bool) -> None:
+        """电视开机完成：这时才改状态、回填结果。等待期间用户可能说过话，不能和正在进行的回答撞上。"""
+        with self.lock:
+            if self.closed or self.tv_timer is None:  # 已挂断，或刚好在到点时被关掉
                 return
-            if self.repeats >= REPEAT_LIMIT and not self.ending and not self.owe_reply:
-                # 工具结果已回填，但不再请求下一轮，避免同一个调用一直重复停不下来
-                self.push({"type": "assistant_done", "final": True})
-            else:
-                self._respond()  # 带着工具结果再说一轮
+            self.tv_timer = None
+            calls, self.tv_waiting = self.tv_waiting, []
+            if not calls:  # 等待期间重连过：电视照样打开，但新会话不认识之前的调用
+                self.room.execute("set_tv_power", {"on": True})
+                self.push({"type": "state", "state": self.room.state})
+                return
+            self._run_tools(calls, tv_ready=True)
+            if self.user_talking or self.awaiting is not None:
+                return  # 用户这句说完服务端会回答，或另一批工具执行完会再请求，那时都能看到电视的结果
+            if self.response_open or self.create_inflight:
+                self.owe_reply = True  # 等当前回答结束再说
+                return
+            self._after_tools(spoke)
+
+    def _cancel_tv_on(self) -> None:
+        """开机途中要求关电视：不再等，否则到点电视又自己亮了。"""
+        if self.tv_timer is not None:
+            self._log("·", "tv_on_cancelled")
+            self.tv_timer.cancel()
+            self.tv_timer = None
+        calls, self.tv_waiting = self.tv_waiting, []
+        for call in calls:
+            self.session.create_item({"type": "function_call_output", "call_id": call["call_id"],
+                                      "output": json.dumps(TV_ON_CANCELLED, ensure_ascii=False)})
+
+    def _after_tools(self, spoke: bool) -> None:
+        if self.ending and spoke:  # 调 end_call 的同时已经道过别，不再多说一轮
+            self.push({"type": "hangup"})
+            return
+        if self.repeats >= REPEAT_LIMIT and not self.ending and not self.owe_reply:
+            # 工具结果已回填，但不再请求下一轮，避免同一个调用一直重复停不下来
+            self.push({"type": "assistant_done", "final": True})
+        else:
+            self._respond()  # 带着工具结果再说一轮
 
     def _respond(self) -> None:
         self.owe_reply = False  # 新的 response 会带上历史里所有用户的话
@@ -328,8 +402,12 @@ class DemoSession:
         """距离判定用户说完过了多少毫秒，给页面画时间线。"""
         return None if self.speech_stopped_at is None else int((time.monotonic() - self.speech_stopped_at) * 1000)
 
-    def _run_tools(self, calls: list[dict[str, Any]]) -> None:
+    def _run_tools(self, calls: list[dict[str, Any]], tv_ready: bool = False) -> None:
+        """按顺序执行并回填结果。电视从关到开的调用先放进 tv_waiting，等开机完成（tv_ready=True）再执行。"""
         for call in calls:
+            if _is_tv_on(call) and not tv_ready and not self.room.state["tv"]["on"]:
+                self.tv_waiting.append(call)
+                continue
             if call["name"] == "end_call":
                 self.ending = True
                 self._log("·", "tool", name="end_call", ok=True)
@@ -345,6 +423,11 @@ class DemoSession:
             else:
                 output = self.room.execute_json(call["name"], arguments)
             result = json.loads(output)
+            if _is_tv_on(call) and result["ok"]:
+                result["message"] = TV_ON_DONE if tv_ready else TV_ALREADY_ON
+                output = json.dumps(result, ensure_ascii=False)
+            elif call["name"] == "set_tv_power" and result["ok"]:
+                self._cancel_tv_on()
             self._log("·", "tool", name=call["name"], ok=result.get("ok"), error=result.get("error"))
             self.push({"type": "tool", "name": call["name"], "args": parse_args(arguments),
                        "result": result, "ms": self._since_stop()})

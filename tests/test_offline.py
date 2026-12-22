@@ -379,6 +379,7 @@ def _demo(events, played=True, drop=False):
     demo.failures = 0
     demo.ending = False
     demo.playout_seq = 0
+    demo.tv_timer = None
     demo.lock = threading.RLock()
     demo._reset_turn_state()
     demo.log = None
@@ -558,6 +559,140 @@ def test_demo_ignores_a_playout_report_for_another_reply():
     demo.on_played(1)  # 重复的回报只执行一次
     assert demo.room.state["light_on"] is True
     assert demo.session.responses == 1
+
+
+def _fake_timers(monkeypatch):
+    """换掉定时器：不真等，只记下 (秒数, 到点时的触发函数)。"""
+    timers = []
+
+    class FakeTimer:
+        def __init__(self, seconds, function, args):
+            timers.append((seconds, lambda: function(*args)))
+
+        def start(self):
+            pass
+
+        def cancel(self):
+            pass
+
+    monkeypatch.setattr("voice_s2s_lab.demo.threading.Timer", FakeTimer)
+    return timers
+
+
+def _demo_turning_tv_on(monkeypatch):
+    """同一次回复里开电视和开灯，返回 demo 和「电视开机完成」的触发函数（不真等 10 秒）。"""
+    timers = _fake_timers(monkeypatch)
+    demo = _demo([*_demo_tool(1, name="set_tv_power")[:1], *_demo_tool(2)])
+    demo.room.state["tv"]["on"] = False
+    demo._read_events(demo.session)
+    demo.closed = False  # 事件读完不算挂断，通话还在
+    [(seconds, ready)] = timers
+    assert seconds == 10
+    return demo, ready
+
+
+def test_demo_tv_hint_does_not_leak_into_the_eval_tools():
+    from voice_s2s_lab.demo import TV_ON_HINT, _demo_tools
+    from voice_s2s_lab.room import TOOLS
+
+    assert TV_ON_HINT in json.dumps(_demo_tools(TOOLS), ensure_ascii=False)
+    assert TV_ON_HINT not in json.dumps(TOOLS, ensure_ascii=False)
+
+
+def test_demo_tv_takes_time_to_turn_on(monkeypatch):
+    demo, ready = _demo_turning_tv_on(monkeypatch)
+    assert demo.room.state["light_on"] is True  # 灯不用等电视
+    assert demo.room.state["tv"]["on"] is False and demo.session.responses == 0
+    items = []
+    demo.session.create_item = items.append
+    ready()
+    assert demo.room.state["tv"]["on"] is True and demo.session.responses == 1
+    assert [item["call_id"] for item in items] == ["c1"] and "已经打开" in items[0]["output"]  # 写明已打开，模型才不会说「正在打开」
+
+
+def test_demo_tv_ready_does_not_collide_with_another_answer(monkeypatch):
+    demo, ready = _demo_turning_tv_on(monkeypatch)
+    demo.user_talking = True  # 用户正在说：说完服务端会自己回答
+    ready()
+    assert demo.room.state["tv"]["on"] is True
+    assert demo.session.responses == 0 and not demo.owe_reply
+
+    demo, ready = _demo_turning_tv_on(monkeypatch)
+    demo.response_open = 1  # 模型正在回答别的：等它结束再补
+    ready()
+    assert demo.session.responses == 0 and demo.owe_reply
+
+
+def test_demo_tv_ready_after_reconnect_only_changes_the_room(monkeypatch):
+    demo, ready = _demo_turning_tv_on(monkeypatch)
+    demo._recover(demo.session, "断开")
+    items = []
+    demo.session.create_item = items.append
+    ready()
+    assert demo.room.state["tv"]["on"] is True
+    assert demo.session.responses == 0 and items == []
+
+
+def _tv(i, on):
+    return _demo_tool(i, arguments=json.dumps({"on": on}), name="set_tv_power")
+
+
+def _say(demo, *events):
+    """模型又回了一次带工具的话（页面随即播完）。"""
+    demo.session = _FakeRealtime(events)
+    demo.session.on_end = lambda: setattr(demo, "closed", True)
+    items = []
+    demo.session.create_item = items.append
+    demo._read_events(demo.session)
+    demo.closed = False
+    return items
+
+
+def test_demo_tv_only_waits_when_going_from_off_to_on(monkeypatch):
+    timers = _fake_timers(monkeypatch)
+    demo = _demo([])
+    assert demo.room.state["tv"]["on"] is True
+
+    [item] = _say(demo, *_tv(1, True))  # 开 → 开
+    assert timers == [] and demo.session.responses == 1 and "本来就开着" in item["output"]
+
+    _say(demo, *_tv(2, False))  # 开 → 关
+    assert timers == [] and demo.session.responses == 1 and demo.room.state["tv"]["on"] is False
+
+    _say(demo, *_tv(3, False))  # 关 → 关
+    assert timers == [] and demo.session.responses == 1
+
+    assert _say(demo, *_tv(4, True)) == []  # 关 → 开
+    assert len(timers) == 1 and demo.session.responses == 0 and demo.room.state["tv"]["on"] is False
+
+
+def test_demo_restarting_tv_in_one_reply_still_waits(monkeypatch):
+    timers = _fake_timers(monkeypatch)
+    demo = _demo([])
+    _say(demo, _tv(1, False)[0], *_tv(2, True))  # 先关再开：轮到「开」时电视已经关了
+    assert len(timers) == 1 and demo.room.state["tv"]["on"] is False
+
+
+def test_demo_turning_tv_off_while_it_starts_cancels_the_start(monkeypatch):
+    demo, ready = _demo_turning_tv_on(monkeypatch)
+    items = _say(demo, *_tv(3, False))
+    assert {item["call_id"] for item in items} == {"c1", "c3"}  # 等着的「开」也要有结果
+    assert demo.session.responses == 1
+    ready()  # 刚好到点、没来得及取消：也不能再打开
+    assert demo.room.state["tv"]["on"] is False and demo.session.responses == 1
+
+    timers = _fake_timers(monkeypatch)
+    _say(demo, _tv(4, True)[0], *_tv(5, False))  # 同一次回复里先开后关
+    assert timers == [] and demo.room.state["tv"]["on"] is False and demo.session.responses == 1
+
+
+def test_demo_asking_again_while_tv_starts_does_not_restart_the_wait(monkeypatch):
+    demo, ready = _demo_turning_tv_on(monkeypatch)
+    timers = _fake_timers(monkeypatch)
+    items = _say(demo, *_tv(3, True))
+    assert timers == [] and items == [] and demo.session.responses == 0
+    ready()
+    assert [item["call_id"] for item in items] == ["c1", "c3"] and demo.session.responses == 1
 
 
 def test_demo_skips_tools_of_a_cancelled_response():
