@@ -759,10 +759,6 @@ async function start() {
       if (turn) { turn.speakMs = m.ms; drawTrack(turn); }
       lat.textContent = `说完 → 开口 ${(m.ms / 1000).toFixed(2)}s`; lat.style.display = "inline-block";
     }
-    else if (m.type === "await_playout") {  // 这段回复播完再告诉服务端，服务端那时才执行工具，说到哪做到哪
-      const wait = Math.max(0, nextTime - ctx.currentTime) * 1000;
-      setTimeout(() => { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "played", id: m.id })); }, wait);
-    }
     else if (m.type === "error") addError(m.message);
     else if (m.type === "hangup") {  // 模型道别后挂断：等道别播完再断开
       const wait = Math.max(0, nextTime - ctx.currentTime) * 1000;

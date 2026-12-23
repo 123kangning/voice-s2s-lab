@@ -366,9 +366,8 @@ class _FakeRealtime:
         self.closed = True
 
 
-def _demo(events, played=True, drop=False):
-    """played=True 时模拟页面：收到 await_playout 立刻回报播完（相当于没有排队的语音）。
-    drop=False 时事件读完就当用户挂断了；drop=True 时当作服务端意外关了会话，会触发重连（新会话不再有事件）。"""
+def _demo(events, drop=False):
+    """drop=False 时事件读完就当用户挂断了；drop=True 时当作服务端意外关了会话，会触发重连（新会话不再有事件）。"""
     demo = DemoSession.__new__(DemoSession)
     demo.room = Room()
     demo.session = _FakeRealtime(events, on_end=None if drop else lambda: setattr(demo, "closed", True))
@@ -378,7 +377,6 @@ def _demo(events, played=True, drop=False):
     demo.closed = False
     demo.failures = 0
     demo.ending = False
-    demo.playout_seq = 0
     demo.lanes = {}
     demo._spawn = lambda work: work()  # 工具当场跑完；慢接口的测试换回真线程
     demo.lock = threading.RLock()
@@ -387,13 +385,7 @@ def _demo(events, played=True, drop=False):
     demo.speech_stopped_at = None
     demo.first_audio_sent = False
     demo.pushed = []
-
-    def push(message):
-        demo.pushed.append(message)
-        if played and isinstance(message, dict) and message.get("type") == "await_playout":
-            demo.on_played(message["id"])
-
-    demo.push = push
+    demo.push = demo.pushed.append
     return demo
 
 
@@ -531,53 +523,17 @@ def test_demo_asks_again_when_the_confirmed_arguments_differ():
     assert demo.room.state["issues"] == []
 
 
-def test_demo_runs_tools_only_after_the_page_reports_playout():
-    # 2026-12-22 实测：生成比播放快，按生成完执行时「话还没说到，电视先开了」
-    demo = _demo([{"type": "response.audio.delta", "delta": "AAAA"}, *_demo_tool(1)], played=False)
-    demo._read_events(demo.session)
-    assert demo.room.state["light_on"] is False  # 页面还在播：不执行，也不请求下一轮
-    assert demo.session.responses == 0
-    assert {"type": "await_playout", "id": 1} in demo.pushed
-    demo.closed = False  # 事件读完不算挂断，通话还在
-    demo.on_played(1)
-    assert demo.room.state["light_on"] is True
-    assert demo.session.responses == 1
-
-
-def test_demo_still_runs_tools_when_the_user_speaks_before_playout():
-    # 2026-12-24 真实通话：「正在打开电视」差 0.2 秒播完时用户开口，调用被丢掉，模型还以为在办
-    demo = _demo([*_demo_tool(1), {"type": "input_audio_buffer.speech_started"}], played=False)
+def test_demo_runs_tools_right_away_even_if_the_user_speaks_over_the_reply():
+    # 2026-12-24 真实通话：以前等「正在打开电视」播完才执行，用户在播完前开口，调用被丢掉，模型还以为在办
+    demo = _demo([
+        {"type": "response.audio.delta", "delta": "AAAA"}, *_demo_tool(1),
+        {"type": "input_audio_buffer.speech_started"},
+    ])
     items = []
     demo.session.create_item = items.append
     demo._read_events(demo.session)
     assert demo.room.state["light_on"] is True
-    assert demo.session.responses == 0  # 用户正在说，说完服务端会自己回答
-    demo.on_played(1)  # 打断后页面那边迟到的回报，不会再执行一遍
     assert [item["call_id"] for item in items] == ["c1"]
-
-
-def test_demo_does_not_hang_up_when_the_user_speaks_over_the_goodbye():
-    # 道别还没播完用户又开口：不挂断，并告诉模型没挂
-    demo = _demo([])
-    items = []
-    demo.session.create_item = items.append
-    demo.awaiting = (1, [{"name": "end_call", "arguments": "{}", "call_id": "bye"}], True)
-    demo.user_talking = True
-    demo._run_awaiting_now()
-    assert demo.ending is False and {"type": "hangup"} not in demo.pushed
-    assert [item["call_id"] for item in items] == ["bye"] and json.loads(items[0]["output"])["ok"] is False
-
-
-def test_demo_ignores_a_playout_report_for_another_reply():
-    demo = _demo(_demo_tool(1), played=False)
-    demo._read_events(demo.session)
-    demo.closed = False  # 事件读完不算挂断，通话还在
-    demo.on_played(2)
-    assert demo.room.state["light_on"] is False
-    demo.on_played(1)
-    demo.on_played(1)  # 重复的回报只执行一次
-    assert demo.room.state["light_on"] is True
-    assert demo.session.responses == 1
 
 
 def _call(i, name, **args):
@@ -603,9 +559,9 @@ class _SlowTv:
         self.demo.session.create_item = self.items.append
 
     def say(self, *calls):
-        """模型回了一次带工具的话，页面播完了。"""
-        self.demo.awaiting = (1, list(calls), False)
-        self.demo.on_played(1)
+        """模型回了一次带工具的话。"""
+        with self.demo.lock:
+            self.demo._run_tools(list(calls), False)
         if "other" in self.demo.lanes:
             self.demo.lanes["other"].join(5)
 

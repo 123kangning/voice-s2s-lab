@@ -133,9 +133,6 @@ class LiveDemoSession:
             self.log.close()
             self.log = None
 
-    def on_played(self, seq: int) -> None:
-        """Realtime 版页面协议里的「播完了」；Live 不等播完，用不到。"""
-
     def _transcript(self) -> str:
         return "\n".join(f"{who}：{text}" for who, text in self.dialog)
 

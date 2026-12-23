@@ -11,9 +11,9 @@
    所有工具都在后台线程调用，返回了才回填结果，期间照常对话；工具描述里要求模型开电视前先说一声，免得用户以为卡住了。
    评测里立刻返回、描述不变。
 
-浏览器 ←→ 本服务（WebSocket）：上行是 16kHz PCM 二进制帧和 played 消息（某段回复播完了）；下行是 24kHz PCM 二进制帧
+浏览器 ←→ 本服务（WebSocket）：上行是 16kHz PCM 二进制帧；下行是 24kHz PCM 二进制帧
 （回复语音）和 JSON 消息（state / user / speech_stopped / assistant_delta / assistant_done / tool / interrupt / latency /
-await_playout / hangup / error）。带工具的回复等页面回报播完才执行工具，播放进度以页面为准，服务端不估算。
+hangup / error）。模型发起工具调用后马上执行，不等语音播完；用户插话只停语音，不影响工具。
 页面的 3D 会议室用 three.js（static/three/，MIT 协议），由本服务直接提供。
 """
 
@@ -179,9 +179,8 @@ class DemoSession:
         config["instructions"] += END_CALL_PROMPT
         self.config = config
         self.ending = False  # 模型已调用 end_call，等道别那一轮说完就挂断
-        self.playout_seq = 0  # await_playout 的编号，跨会话递增，旧会话迟到的「播完了」对不上
         self.lanes: dict[str, threading.Thread] = {}  # 每台设备最近一次调用的线程，后来的排在它后面；重连不影响
-        self.lock = threading.RLock()  # 读事件线程、页面「播完了」消息、工具线程都会改会话状态
+        self.lock = threading.RLock()  # 读事件线程和工具线程都会改会话状态
         self._reset_turn_state()
         self.log: SessionLog | None = None
         self.speech_stopped_at: float | None = None
@@ -229,7 +228,6 @@ class DemoSession:
                     kind = event.get("type")
                     if kind == "input_audio_buffer.speech_started":
                         self.user_talking = True
-                        self._run_awaiting_now()
                         self.last_call, self.repeats = None, 0  # 新的一句，重复次数重新算
                         self.push({"type": "interrupt"})  # 用户开口：页面立刻停掉正在播的回复
                     elif kind == "input_audio_buffer.speech_stopped":
@@ -269,11 +267,7 @@ class DemoSession:
                             self.push({"type": "hangup"})  # 页面等道别播完再断开
                             return
                         if calls:
-                            # 播放进度只有页面知道：让页面这段播完回一句「播完了」，那时再执行（on_played）
-                            self.playout_seq += 1
-                            self.awaiting = (self.playout_seq, calls, spoke)
-                            self._log("→", "await_playout", id=self.playout_seq)
-                            self.push({"type": "await_playout", "id": self.playout_seq})
+                            self._run_tools(calls, spoke)  # 收到就执行，不等语音播完；之后用户插话只停语音，不影响工具
                             calls = []
                         elif self.owe_reply:
                             self._respond()
@@ -316,7 +310,7 @@ class DemoSession:
             self.push({"type": "hangup"})  # 页面播完已有的语音再断开，显示「通话已结束」
 
     def _reset_turn_state(self) -> None:
-        """跟着实时会话走的状态。会话一换（重连）就从头开始：旧会话里的计数、待确认、待播完的工具都作废。"""
+        """跟着实时会话走的状态。会话一换（重连）就从头开始：旧会话里的计数、待确认的工具都作废。"""
         self.user_turn = 0  # 用户说完、进了对话历史的句数，用来判断两次调用之间用户有没有说过话
         self.response_turn = 0  # 当前这次回答开始生成时的 user_turn，即模型生成它时看到了几句用户的话
         # 待确认的调用：(工具名, 参数) → 提出时的 response_turn。按调用分开记，签出和报修、不同类别的报修同时提出时互不覆盖
@@ -327,8 +321,6 @@ class DemoSession:
         self.response_open = 0  # 已收到 response.created、还没收到 response.done 的个数
         self.create_inflight = False  # 已发出 response.create，服务端还没确认
         self.user_talking = False  # 用户已开口、服务端还没开始回答这句
-        # 带工具的回复要等页面播完才执行：(编号, 工具调用, 这段是否出过声音)。生成比播放快，按生成完执行会「话没说到、设备先动」
-        self.awaiting: tuple[int, list[dict[str, Any]], bool] | None = None
 
     def _events(self, session):
         """读服务端事件。请求类错误（invalid_request_error）SDK 会抛出，处理后接着读；会话因此关闭时由 _recover 重连。"""
@@ -347,29 +339,6 @@ class DemoSession:
                     with self.lock:
                         self.owe_reply = True
                         self._answer_if_owed()  # 当前 response 已经结束时，不会再有 response.done 来触发补答
-
-    def on_played(self, seq: int) -> None:
-        """页面报告第 seq 段回复已播完：这时才执行它带的工具，再请求下一轮。用户插话时已经提前执行过的，迟到的报告忽略。"""
-        with self.lock:
-            self._log("←", "played", id=seq)
-            if self.awaiting is None or self.awaiting[0] != seq:
-                return
-            _, calls, spoke = self.awaiting
-            self.awaiting = None
-            self._run_tools(calls, spoke)
-
-    def _run_awaiting_now(self) -> None:
-        """话还没播完用户就开口：只停语音，已经发起的工具马上执行，不能丢。丢了模型也不知道，会一直以为在办
-        （2026-12-24 真实通话：说了正在打开电视，其实没执行）。挂断例外：用户还要说话就不挂，并告诉模型。"""
-        if self.awaiting is None:
-            return
-        _, calls, spoke = self.awaiting
-        self.awaiting = None
-        for call in calls:
-            if call["name"] == "end_call":
-                output = json.dumps({"ok": False, "message": "用户又开口了，没有挂断，继续通话。"}, ensure_ascii=False)
-                self.session.create_item({"type": "function_call_output", "call_id": call["call_id"], "output": output})
-        self._run_tools([call for call in calls if call["name"] != "end_call"], spoke)
 
     def _after_tools(self, spoke: bool) -> None:
         if self.ending and spoke:  # 调 end_call 的同时已经道过别，不再多说一轮
@@ -456,8 +425,8 @@ class DemoSession:
             batch["left"] -= 1
             if batch["left"]:
                 return
-            if self.user_talking or self.awaiting is not None:
-                return  # 用户这句说完服务端会回答，或另一批工具执行完会再请求，那时都能看到这次的结果
+            if self.user_talking:
+                return  # 用户这句说完服务端会回答，那时能看到这次的结果
             if self.response_open or self.create_inflight:
                 self.owe_reply = True  # 模型正在说别的，等它结束再说
                 return
@@ -492,8 +461,6 @@ async def main(open_browser: bool, session_class: Callable[..., Any] = DemoSessi
                 try:
                     if isinstance(message, bytes):
                         await asyncio.to_thread(demo.session.append_audio, message)
-                    elif (m := json.loads(message)).get("type") == "played":
-                        await asyncio.to_thread(demo.on_played, m["id"])
                 except Exception as exc:  # 单条消息出错不结束通话：重连期间的音频丢掉即可，会话真断了由读事件那边重连
                     await asyncio.to_thread(demo._log, "·", "page_message_error", name=type(exc).__name__, message=str(exc)[:300])
         finally:
