@@ -502,11 +502,20 @@ def test_demo_needs_a_new_confirmation_for_a_later_report():
     assert demo.room.state["issues"] == ["device"]
 
 
-def test_demo_drops_a_pending_confirmation_when_the_user_moves_on():
-    # 问确认后用户说了别的（又一句话），再调报修时要重新确认
+def test_demo_keeps_a_pending_confirmation_when_the_user_hesitates():
+    # 2026-12-24 真实通话：问完后用户先说「不确认」，再说「那我确认吧」，又被从头问了一遍
     demo = _demo([_SPEECH, *_demo_report(1), _SPEECH, _SPEECH, *_demo_report(2)])
     demo._read_events(demo.session)
-    assert demo.room.state["issues"] == []
+    assert demo.room.state["issues"] == ["device"]
+
+
+def test_demo_shows_a_tool_when_it_starts_and_updates_it_when_it_returns(monkeypatch):
+    tv = _SlowTv(monkeypatch)
+    tv.say(_call(1, "set_tv_power", on=True))
+    kinds = lambda: [(m["type"], m["id"]) for m in tv.demo.pushed if isinstance(m, dict) and m["type"] in ("tool_start", "tool")]
+    assert kinds() == [("tool_start", "c1")]  # 接口还没返回，页面已经能看到
+    tv.boot()
+    assert kinds() == [("tool_start", "c1"), ("tool", "c1")]
 
 
 def test_demo_ignores_a_repeat_from_an_answer_that_started_before_the_user_spoke():

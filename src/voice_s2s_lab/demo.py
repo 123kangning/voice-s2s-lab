@@ -13,7 +13,7 @@
 
 浏览器 ←→ 本服务（WebSocket）：上行是 16kHz PCM 二进制帧；下行是 24kHz PCM 二进制帧
 （回复语音）和 JSON 消息（state / user / speech_stopped / assistant_delta / assistant_done / tool / interrupt / latency /
-hangup / error）。模型发起工具调用后马上执行，不等语音播完；用户插话只停语音，不影响工具。
+tool_start / hangup / error）。模型发起工具调用后马上执行，不等语音播完；用户插话只停语音，不影响工具。
 页面的 3D 会议室用 three.js（static/three/，MIT 协议），由本服务直接提供。
 """
 
@@ -315,6 +315,7 @@ class DemoSession:
         self.response_turn = 0  # 当前这次回答开始生成时的 user_turn，即模型生成它时看到了几句用户的话
         # 待确认的调用：(工具名, 参数) → 提出时的 response_turn。按调用分开记，签出和报修、不同类别的报修同时提出时互不覆盖
         self.pending: dict[tuple[str, str], int] = {}
+        self.confirmed: dict[tuple[str, str], int] = {}  # 已确认并执行的调用 → 执行时的 response_turn
         self.last_call: tuple[str, dict[str, Any]] | None = None  # 这次用户开口后最近一次工具调用 (工具名, 参数)
         self.repeats = 0  # last_call 连续出现的次数；到 REPEAT_LIMIT 就不再 response.create
         self.owe_reply = False  # 用户的话在我们手动发起的 response 进行中被判停，服务端没自动回答，要补一次
@@ -392,6 +393,9 @@ class DemoSession:
 
     def _start_device_call(self, batch: dict[str, Any], call: dict[str, Any]) -> None:
         """接口可能卡很久，放到后台线程调，不占锁，对话照常。发给同一台设备的按顺序来，不同设备互不等待。"""
+        # 发起时就显示在当前这条对话上，返回后按编号更新，不会跑到后面的对话里
+        self.push({"type": "tool_start", "id": call["call_id"], "name": call["name"],
+                   "args": parse_args(call.get("arguments") or "{}"), "ms": self._since_stop()})
         lane = "tv" if call["name"] in TV_TOOLS else "other"
         previous = self.lanes.get(lane)
 
@@ -415,12 +419,12 @@ class DemoSession:
             if self.closed:
                 return
             self.push({"type": "state", "state": self.room.state})
-            if batch["session"] is not self.session:  # 等待期间重连过：设备照样变了，但新会话不认识这次调用
-                return
             result = json.loads(output)
             self._log("·", "tool", name=call["name"], ok=result.get("ok"), error=result.get("error"))
-            self.push({"type": "tool", "name": call["name"], "args": parse_args(call.get("arguments") or "{}"),
+            self.push({"type": "tool", "id": call["call_id"], "name": call["name"], "args": parse_args(call.get("arguments") or "{}"),
                        "result": result, "ms": self._since_stop()})
+            if batch["session"] is not self.session:  # 等待期间重连过：设备照样变了，但新会话不认识这次调用
+                return
             self.session.create_item({"type": "function_call_output", "call_id": call["call_id"], "output": output})
             batch["left"] -= 1
             if batch["left"]:
@@ -433,10 +437,14 @@ class DemoSession:
             self._after_tools(batch["spoke"])
 
     def _confirmed(self, name: str, args: dict[str, Any]) -> bool:
-        """上一句话里提出、看到下一句用户的话后同名同参再调才放行；否则记为待确认（用户中间说了别的，旧的自然作废）。"""
+        """问过之后，用户又说了话，模型再同名同参调用就放行；否则记为待确认。
+        用户犹豫、先说不确认、中间聊了别的都不作废（2026-12-24 真实通话：犹豫一句后再确认，又被从头问起）。执行过才作废。"""
         key = (name, json.dumps(args, sort_keys=True, ensure_ascii=False))
-        if self.pending.get(key) == self.response_turn - 1:
-            # 不删：这次回答里同样的调用一起放行（比如电视、空调各报一次 device）；用户再说一句后自然失效
+        if self.confirmed.get(key) == self.response_turn:
+            return True  # 这次回答里同样的调用一起放行（比如电视、空调各报一次 device）
+        if self.pending.get(key, self.response_turn) < self.response_turn:
+            del self.pending[key]
+            self.confirmed[key] = self.response_turn
             return True
         self.pending[key] = self.response_turn
         return False

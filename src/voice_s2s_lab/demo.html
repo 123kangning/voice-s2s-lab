@@ -626,6 +626,7 @@ const TOOL_TEXT = {
 };
 const toolText = (m) => (TOOL_TEXT[m.name] ? TOOL_TEXT[m.name](m.args || {}) : m.name) + (m.result?.need_confirm ? "（待确认）" : m.result?.ok === false ? "（失败）" : "");
 
+const chips = new Map();  // 还没返回的工具：调用编号 → 页面上的标签
 let turn = null;  // 当前这一轮：{ el, user, bot, calls, marks: [{kind, ms}], speakMs }
 function newTurn() {
   document.getElementById("empty")?.remove();
@@ -747,8 +748,17 @@ async function start() {
       panel.scrollTop = panel.scrollHeight;
     }
     else if (m.type === "assistant_done") { if (m.final || turn?.el.querySelector(".a").textContent) thinking = false; }
-    else if (m.type === "tool") {
+    else if (m.type === "tool_start") {  // 发起时就记在这条对话上，返回后更新同一个标签
       const t = turn || newTurn(), text = toolText(m);
+      const chip = document.createElement("span"); chip.textContent = text + "（进行中…）";
+      if (m.name.startsWith("get_")) chip.className = "q";
+      t.el.querySelector(".calls").appendChild(chip); chips.set(m.id, chip);
+      if (m.ms != null) { t.marks.push({ ms: m.ms, text }); drawTrack(t); }
+    }
+    else if (m.type === "tool") {
+      const text = toolText(m), started = chips.get(m.id);
+      if (started) { started.textContent = text; chips.delete(m.id); return; }
+      const t = turn || newTurn();
       const chip = document.createElement("span"); chip.textContent = text;
       if (m.name.startsWith("get_")) chip.className = "q";
       t.el.querySelector(".calls").appendChild(chip);
