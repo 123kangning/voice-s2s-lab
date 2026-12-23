@@ -77,6 +77,8 @@ TV_ON_HINT = (
     "工具返回结果之前，电视都还没打开：这期间用户说别的事就照常处理，提到电视只能说还在打开，不能说已经打开。"
     "关闭电视很快，直接调用。"
 )
+# 不写明效果，用户问「签出后会怎样」时模型会编（2026-12-24 实测：「设备会重置」「记录离开时间」）
+CHECK_OUT_HINT = "签出只把会议室标记为未签到，不会关闭或重置任何设备。用户问签出后会怎样时只说这些，不要补充别的效果。"
 # 结果只有 ok 时，模型会当成「指令已收到」，电视亮了还说「正在打开，请稍等」（2026-12-22 实测）
 TV_ON_DONE = "电视已经打开，不用再等。"
 TV_ALREADY_ON = "电视本来就开着，不用等。"
@@ -137,11 +139,13 @@ def call_device_or_timeout(room: Room, name: str, arguments: str) -> str:
 
 
 def _demo_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """评测工具加上 Demo 自己的：开电视的描述补一段说明，多一个 end_call。不改动评测共用的 TOOLS。"""
+    """评测工具加上 Demo 自己的：开电视、签出的描述各补一段说明，多一个 end_call。不改动评测共用的 TOOLS。"""
     tools = copy.deepcopy(tools)
     for tool in tools:
         if tool["function"]["name"] == "set_tv_power":
             tool["function"]["description"] += TV_ON_HINT
+        elif tool["function"]["name"] == "check_out":
+            tool["function"]["description"] += CHECK_OUT_HINT
     return [*tools, END_CALL]
 
 

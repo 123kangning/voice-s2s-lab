@@ -583,12 +583,13 @@ class _SlowTv:
         return [item["call_id"] for item in self.items]
 
 
-def test_demo_tv_hint_does_not_leak_into_the_eval_tools():
-    from voice_s2s_lab.demo import TV_ON_HINT, _demo_tools
+def test_demo_hints_do_not_leak_into_the_eval_tools():
+    from voice_s2s_lab.demo import CHECK_OUT_HINT, TV_ON_HINT, _demo_tools
     from voice_s2s_lab.room import TOOLS
 
-    assert TV_ON_HINT in json.dumps(_demo_tools(TOOLS), ensure_ascii=False)
-    assert TV_ON_HINT not in json.dumps(TOOLS, ensure_ascii=False)
+    for hint in (TV_ON_HINT, CHECK_OUT_HINT):
+        assert hint in json.dumps(_demo_tools(TOOLS), ensure_ascii=False)
+        assert hint not in json.dumps(TOOLS, ensure_ascii=False)
 
 
 def test_demo_blocking_tv_call_does_not_hold_up_the_conversation(monkeypatch):
