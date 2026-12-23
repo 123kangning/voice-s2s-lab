@@ -733,6 +733,7 @@ async function start() {
     const m = JSON.parse(e.data);
     if (m.type === "state") applyState(m.state);
     else if (m.type === "interrupt") { stopPlayback(); thinking = false; newTurn(); }
+    else if (m.type === "new_turn") newTurn();  // Live 没有轮次，由服务端决定何时另起一段；不打断正在播的语音
     else if (m.type === "speech_stopped") { thinking = true; if (!turn) newTurn(); }
     else if (m.type === "user") {
       const t = turn || newTurn();

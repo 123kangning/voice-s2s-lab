@@ -61,3 +61,23 @@ UTF-8 JSONL，一行一个事件。必有三个字段：
 3. `· owe_reply` 的 `action`：`create` 是立刻补了 `→ response.create`；`wait` 是当时还有回答占着名额，要等后面的 `response.done` 再补。
 
 `speech_stopped` 错误在 `response.done` 之后，并且没有随后的 `owe_reply` / `response.create`，这句就是被晾住了。
+
+## Live Demo
+
+`demo_live.py` 和 `live_agent.py` 里，上面已经写过的 `session.update`、`close`、`reader_error`、`tool_call`、`tool` 字段相同。下面是 Live 会记、上一节表里没有的事件。`error`、`recover`、`recover_failed` 普通 Demo 也会写，只是上面没列。
+
+| type | dir | 额外字段 |
+|---|---|---|
+| `session.input_transcript.delta` | `←` | `text` 这一小段用户转写 |
+| `session.output_transcript.delta` | `←` | `text` 这一小段模型说的话 |
+| `session.output_audio.interrupted` | `←` | 无 |
+| `session.usage.updated` | `←` | `seconds` |
+| `error` | `←` | `error` |
+| `session.delegation.created` | `←` | `delegation_id`，`summary`，`user_text` |
+| `session.commentary.append` | `→` | `delegation_id`，`content` 交给前台去说的结果 |
+| `backend_error` | `·` | `name` 异常类名，`message` |
+| `send_error` | `·` | `name`，`message` |
+| `recover` | `·` | `failures`，`reason` |
+| `recover_failed` | `·` | `failures`，`message` |
+
+其余没单独列出的服务端事件只记 `type`。不记 `session.output_audio.delta`。

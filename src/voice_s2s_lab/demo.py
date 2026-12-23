@@ -443,13 +443,14 @@ class DemoSession:
         return False
 
 
-async def main(open_browser: bool) -> None:
+async def main(open_browser: bool, session_class: Callable[..., Any] = DemoSession, port: int = PORT) -> None:
+    """起页面服务。demo_live 传入自己的会话类和端口，共用同一个页面。"""
     cfg = dashscope_config()
     client = dashscope_client(cfg)
     loop = asyncio.get_running_loop()
 
     async def handle(ws: ServerConnection) -> None:
-        demo = DemoSession(ws, loop, client, cfg)
+        demo = session_class(ws, loop, client, cfg)
         try:
             await asyncio.to_thread(demo.start)
         except Exception as exc:  # 多半是 key 不对或服务没开通：把原因告诉页面
@@ -468,9 +469,9 @@ async def main(open_browser: bool) -> None:
         finally:
             await asyncio.to_thread(demo.close)
 
-    async with serve(handle, "localhost", PORT, process_request=_serve_page, max_size=None):
-        url = f"http://localhost:{PORT}"
-        print(f"Demo 已启动：{url}  （模型 {cfg.omni_model}，排查日志在 logs/demo/，Ctrl+C 退出）")
+    async with serve(handle, "localhost", port, process_request=_serve_page, max_size=None):
+        url = f"http://localhost:{port}"
+        print(f"Demo 已启动：{url}  （模型 {getattr(session_class, 'MODEL', cfg.omni_model)}，排查日志在 logs/demo/，Ctrl+C 退出）")
         if open_browser:
             webbrowser.open(url)
         await asyncio.Future()
