@@ -71,9 +71,9 @@ UTF-8 JSONL，一行一个事件。必有三个字段：
 | `session.input_transcript.delta` | `←` | `text` 这一小段用户转写 |
 | `session.output_transcript.delta` | `←` | `text` 这一小段模型说的话 |
 | `session.output_audio.interrupted` | `←` | 无 |
-| `session.usage.updated` | `←` | `seconds` |
+| `session.usage.updated`、`session.closed` | `←` | `seconds` 累计计费时长，以 `session.closed` 的为准 |
 | `error` | `←` | `error` |
-| `session.delegation.created` | `←` | `delegation_id`，`summary`，`user_text` |
+| `session.delegation.created` | `←` | `delegation_id`，`summary`，`user_text`，`item_id` 用户这句话的编号 |
 | `session.commentary.append` | `→` | `delegation_id`，`content` 交给前台去说的结果 |
 | `backend_error` | `·` | `name` 异常类名，`message` |
 | `send_error` | `·` | `name`，`message` |

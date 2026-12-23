@@ -108,8 +108,8 @@ def _agent(llm, room, hooks):
     return agent
 
 
-def _task(task_id, summary, user_text, heard, dialog="用户：你好"):
-    return Task(task_id, summary, user_text, dialog, heard)
+def _task(task_id, summary, user_text, utterance, dialog="用户：你好"):
+    return Task(task_id, summary, user_text, dialog, f"item_{utterance}")
 
 
 def _block_tv(monkeypatch):
@@ -171,9 +171,7 @@ def _live():
     demo.ending = False
     demo.failures = 0
     demo.dialog = []
-    demo.heard = 0
-    demo.heard_at = 0.0
-    demo.voice_at = 0.0
+    demo.reader = None
     demo.tasks = {}
     demo.log = None
     demo.pushed = []
@@ -394,20 +392,18 @@ def test_is_silent_compares_the_peak_to_the_threshold():
 
 
 def test_live_does_not_push_silent_audio():
-    # 静音帧不推给页面，也不算「正在出声」；有声帧原样推
+    # 静音帧不推给页面；有声帧原样推
     demo = _live()
     _audio(demo, 0, 99, -50)
-    assert demo.pushed == [] and demo.voice_at == 0.0
+    assert demo.pushed == []
     voiced = _audio(demo, 0, 100)
     assert demo.pushed == [voiced]
-    assert demo.voice_at > 0
 
 
 def test_live_delegation_task_keeps_summary_user_text_and_recent_dialog():
     # 委托事件变成后台任务：摘要用事件里的，原话用上下文最后一条用户的话，最近对话用页面已经记下的
     demo = _live()
     demo.dialog = [["用户", "先别动空调"], ["助手", "好"]]
-    demo.heard = 4
     captured = []
     demo.agent = _Bag(submit=lambda task: captured.append(task))
     demo._on_delegation(demo.session, {
@@ -417,14 +413,14 @@ def test_live_delegation_task_keeps_summary_user_text_and_recent_dialog():
         "context": {"messages": [
             {"role": "assistant", "content": "在听"},
             {"role": "user", "content": "昨天说的不算"},
-            {"role": "user", "content": "把灯关掉"},
+            {"role": "user", "content": "把灯关掉", "item_id": "item_7"},
         ]},
     })
     task = captured[0]
     assert task.id == "del-1" and task.summary == "关掉灯光"
     assert task.user_text == "把灯关掉"
     assert task.dialog == "用户：先别动空调\n助手：好"
-    assert task.heard == 4
+    assert task.utterance == "item_7"  # 用服务端给的编号认是哪一句话
     assert demo.tasks["del-1"] is demo.session
     assert {"type": "speech_stopped"} in demo.pushed
 
@@ -529,3 +525,37 @@ def test_live_does_not_reconnect_after_the_page_disconnects():
     assert calls == []
     assert not any(isinstance(item, dict) and item.get("type") == "error" for item in demo.pushed)
     assert {"type": "hangup"} not in demo.pushed
+
+
+def test_live_hangs_up_right_after_the_backend_ends_the_call():
+    # 道别由前台说：后台办完挂断就通知页面，不再给前台塞一句话；页面自己等声音播完
+    demo = _live()
+    llm = _LLM()
+    llm.add("再见", _tool("c1", "end_call", "{}"), _text(""))
+    agent = _agent(llm, demo.room, Hooks(demo._progress, demo._tool_done, demo._finished, demo._log))
+    task = _task("bye", "挂断", "再见", 1)
+    demo.tasks[task.id] = demo.session
+    agent.submit(task).join(2)
+    assert demo.pushed[-1] == {"type": "hangup"} and demo.ending
+    assert demo.session.commentary == []
+
+
+def test_live_close_waits_for_the_server_to_confirm():
+    # 官方流程：先发 session.close，收到 session.closed 再断开连接
+    demo = _live()
+    order = []
+    asked = threading.Event()
+
+    def events():
+        assert asked.wait(1)
+        order.append("session.closed")
+        yield {"type": "session.closed", "usage": {"seconds": 12}}
+
+    demo.session.events = events
+    demo.session.end_session = lambda: (order.append("session.close"), asked.set())
+    demo.session.close = lambda: order.append("断开")
+    demo.reader = threading.Thread(target=demo._read_events, args=(demo.session,), daemon=True)
+    demo.reader.start()
+    demo.close()
+    assert order == ["session.close", "session.closed", "断开"]
+    assert demo.pushed == []  # 页面已经走了，不再推消息，也不重连

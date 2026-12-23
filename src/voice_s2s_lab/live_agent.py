@@ -23,7 +23,7 @@ BACKEND_PROMPT = SYSTEM_PROMPT + (
     "\n带条件的请求，先查状态再判断；条件不满足就什么都不改，并告诉用户原因。"
     "\n「还没办完的操作」已经发给设备、正在执行，不要重复调用；用户问进度时，不调工具，直接回答还在进行中。"
     "这些操作收不回来；用户反悔时，再调用一次相反的操作，设备会按顺序执行。"
-    "\n用户要结束通话时调用 end_call，然后回复一句简短的道别。"
+    "\n用户要结束通话时调用 end_call。道别由前台说，不用你说。"
 )
 
 
@@ -35,7 +35,7 @@ class Task:
     summary: str
     user_text: str  # 用户原话
     dialog: str  # 最近的对话
-    heard: int  # 委托时用户一共说过几段话，用来判断确认是不是在提问之后说的
+    utterance: str  # 这句原话的编号（服务端给的 item_id），用来判断确认是不是提问之后新说的一句
 
 
 @dataclass
@@ -65,7 +65,7 @@ class LiveAgent:
 
     def _run(self, task: Task) -> None:
         with self.lock:
-            asked_before = [key for key, asked in self.pending.items() if asked.heard < task.heard]
+            asked_before = [key for key, asked in self.pending.items() if asked.utterance != task.utterance]
         try:
             reply, hangup = self._loop(task)
         except Exception as exc:  # 后台出错也要给前台一个交代，否则用户一直等不到结果
@@ -108,7 +108,7 @@ class LiveAgent:
     def _request(self, task: Task) -> str:
         with self.lock:
             running = list(self.running.values())
-            pending = [f"{name}({args})" for (name, args), asked in self.pending.items() if asked.heard < task.heard]
+            pending = [f"{name}({args})" for (name, args), asked in self.pending.items() if asked.utterance != task.utterance]
         parts = [f"最近的对话：\n{task.dialog}"]
         if running:
             parts.append("还没办完的操作：" + "；".join(running))
@@ -161,11 +161,11 @@ class LiveAgent:
         return thread
 
     def _confirmed(self, task: Task, name: str, arguments: str) -> bool:
-        """提出之后用户又说过话、并且是另一次委托再调同样的操作，才放行；否则记为待确认。"""
+        """提出之后用户又说了一句，并且因此再次委托、再调同样的操作，才放行；否则记为待确认。"""
         key = (name, json.dumps(parse_args(arguments), sort_keys=True, ensure_ascii=False))
         with self.lock:
             asked = self.pending.get(key)
-            if asked is not None and asked.id != task.id and asked.heard < task.heard:
+            if asked is not None and asked.utterance != task.utterance:
                 del self.pending[key]
                 return True
             self.pending[key] = task

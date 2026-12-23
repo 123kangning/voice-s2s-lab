@@ -18,7 +18,6 @@ import asyncio
 import base64
 import json
 import threading
-import time
 from typing import Any
 
 from websockets.asyncio.server import ServerConnection
@@ -46,13 +45,13 @@ Delegation policy:
 Backend tools:
 - 设备：控制灯、电视、投屏和画面来源、空调、音量，查询它们的状态
 - 会议：签到、签出、报修
-- 通话：挂断电话。只有后端能挂断，只说再见不会挂断
+- 通话：挂断电话
 
 遇到以下情况时，将任务委派给后端：
 - 处理请求需要用到后端功能或进行仔细推理。
 - 用户的更正改变了先前要求处理的任务。
 - 用户回答了后端提出的问题，比如确认或取消。
-- 用户告别或要结束通话。
+- 用户告别或要结束通话：由你简短道别，同时委派后端挂断。
 
 遇到以下情况时，不要委派：
 - 用户打招呼或闲聊，直接回应。
@@ -63,9 +62,7 @@ Backend tools:
 等待期间不要猜测结果，也不要说已经做好。"""
 DIALOG_LINES = 20  # 交给后台、以及重连后带上的最近对话条数
 SILENCE_PEAK = 100  # 服务端不说话时也一直推静音帧；峰值低于它的不发给页面，否则页面一直显示「正在回答」
-SEGMENT_GAP_S = 1.2  # 用户两次转写隔这么久，算另一段话
-GOODBYE_QUIET_S = 2.5  # 办完挂断、安静这么久就断开；前台可能已经道过别，不一定再说
-GOODBYE_MAX_S = 10
+CLOSE_TIMEOUT_S = 2  # 发出 session.close 后最多等这么久，和百炼官方示例一致
 
 
 def is_silent(pcm: bytes) -> bool:
@@ -88,9 +85,7 @@ class LiveDemoSession:
         self.closed = self.ending = False
         self.failures = 0
         self.dialog: list[list[str]] = []  # [说话人, 文字]，同一个人连续说的合并成一条
-        self.heard = 0  # 用户说过几段话
-        self.heard_at = 0.0  # 最近一次用户转写到达的时间
-        self.voice_at = 0.0  # 最近一次有声音的回复到达的时间
+        self.reader: threading.Thread | None = None  # 读当前会话事件的线程
         self.tasks: dict[str, Any] = {}  # 正在办的委托 → 它所属的会话；重连后旧委托的编号就失效了
         self.log: SessionLog | None = None
 
@@ -118,10 +113,14 @@ class LiveDemoSession:
             turn_detection={"type": "duplex"}, delegation={"type": "client"},
         )
         self._log("→", "session.update")
-        threading.Thread(target=self._read_events, args=(self.session,), daemon=True).start()
+        self.reader = threading.Thread(target=self._read_events, args=(self.session,), daemon=True)
+        self.reader.start()
 
     def close(self) -> None:
+        """按官方流程结束：发 session.close，等服务端回 session.closed（带最终计费时长）再断开。"""
         self.closed = True
+        self._send(self.session.end_session)
+        self.reader.join(CLOSE_TIMEOUT_S)
         _close_quietly(self.session)
         self._log("·", "close")
         if self.log is not None:
@@ -149,10 +148,13 @@ class LiveDemoSession:
 
     def _on_event(self, session, event: dict[str, Any]) -> None:
         kind = event["type"]
-        if kind == "session.output_audio.delta":
+        if kind in ("session.usage.updated", "session.closed"):
+            self._log("←", kind, seconds=(event.get("usage") or {}).get("seconds"))
+        elif self.closed:  # 页面已断开，只等 session.closed
+            return
+        elif kind == "session.output_audio.delta":
             pcm = base64.b64decode(event["delta"])
             if not is_silent(pcm):
-                self.voice_at = time.monotonic()
                 self.push(pcm)
         elif kind == "session.output_audio.interrupted":
             self._log("←", kind)
@@ -166,8 +168,6 @@ class LiveDemoSession:
             self.push({"type": "assistant_delta", "text": event.get("delta", "")})
         elif kind == "session.delegation.created":
             self._on_delegation(session, event)
-        elif kind == "session.usage.updated":
-            self._log("←", kind, seconds=(event.get("usage") or {}).get("seconds"))
         elif kind == "error":
             error = event.get("error") or {}
             self._log("←", kind, error=error)
@@ -178,12 +178,8 @@ class LiveDemoSession:
             self._log("←", kind)
 
     def _on_heard(self, text: str) -> None:
-        now = time.monotonic()
         if not self.dialog or self.dialog[-1][0] != "用户":
             self.push({"type": "new_turn"})
-        if now - self.heard_at > SEGMENT_GAP_S:
-            self.heard += 1
-        self.heard_at = now
         self._add_dialog("用户", text)
         self._log("←", "session.input_transcript.delta", text=text)
         self.push({"type": "user", "text": self.dialog[-1][1]})
@@ -195,12 +191,13 @@ class LiveDemoSession:
             self.dialog.append([who, text])
 
     def _on_delegation(self, session, event: dict[str, Any]) -> None:
-        said = [m.get("content") or "" for m in (event.get("context") or {}).get("messages") or [] if m.get("role") == "user"]
+        said = [m for m in (event.get("context") or {}).get("messages") or [] if m.get("role") == "user"]
+        last = said[-1] if said else {}
         task = Task(
-            id=event["delegation_id"], summary=event.get("summary") or "", user_text=said[-1] if said else "",
-            dialog=self._recent(), heard=self.heard,
+            id=event["delegation_id"], summary=event.get("summary") or "", user_text=last.get("content") or "",
+            dialog=self._recent(), utterance=last.get("item_id") or "",
         )
-        self._log("←", event["type"], delegation_id=task.id, summary=task.summary, user_text=task.user_text)
+        self._log("←", event["type"], delegation_id=task.id, summary=task.summary, user_text=task.user_text, item_id=task.utterance)
         self.tasks[task.id] = session
         self.push({"type": "speech_stopped"})  # 页面不说话时显示「思考中」
         self.agent.submit(task)
@@ -227,12 +224,12 @@ class LiveDemoSession:
                 return
             if not self.tasks:
                 self.push({"type": "assistant_done", "final": True})
-            if session is self.session:
+            if hangup:  # 道别由前台说；页面把手头的声音播完再断开
+                self.ending = True
+                self.push({"type": "hangup"})
+            elif session is self.session:
                 self._log("→", "session.commentary.append", delegation_id=task.id, content=reply)
                 self._send(lambda: self.session.append_commentary(reply, delegation_id=task.id))
-            if hangup:
-                self.ending = True
-                threading.Thread(target=self._hang_up_after_goodbye, args=(time.monotonic(),), daemon=True).start()
 
     def _send(self, send) -> None:
         """会话刚好断开时发送会报错：这里只记下来，重连由读事件线程处理。"""
@@ -240,15 +237,6 @@ class LiveDemoSession:
             send()
         except Exception as exc:
             self._log("·", "send_error", name=type(exc).__name__, message=str(exc)[:300])
-
-    def _hang_up_after_goodbye(self, asked_at: float) -> None:
-        """Live 不告诉我们一句话何时说完，只能看声音：安静一会儿就挂断。"""
-        while time.monotonic() - asked_at < GOODBYE_MAX_S:
-            time.sleep(0.2)
-            if time.monotonic() - max(self.voice_at, asked_at) > GOODBYE_QUIET_S:
-                break
-        if not self.closed:
-            self.push({"type": "hangup"})
 
     def _recover(self, session, reason: str) -> None:
         """会话意外结束时换一个接着聊；连续 MAX_RECOVER 次没恢复才挂断，能正常说话就清零。"""
