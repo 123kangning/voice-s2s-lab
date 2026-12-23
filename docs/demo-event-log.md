@@ -36,7 +36,8 @@ UTF-8 JSONL，一行一个事件。必有三个字段：
 | `session.update` | `→` | 无。不写系统提示词和工具定义 |
 | `response.create` | `→` | 无 |
 | `owe_reply` | `·` | `action` 为 `create` 或 `wait`，以及当时的 `response_open`、`create_inflight` |
-| `tool` | `·` | `name`，`ok`，失败时还有 `error` |
+| `tool_call` | `·` | `name`，`call_id`；开始调用设备接口，和后面的 `tool` 之间就是接口耗时 |
+| `tool` | `·` | `name`，`ok`，失败时还有 `error`；接口返回了 |
 | `reader_error` | `·` | `name` 异常类名，`message` |
 | `close` | `·` | 无 |
 

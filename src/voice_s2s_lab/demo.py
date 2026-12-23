@@ -7,8 +7,9 @@
 2. 多一个 end_call 工具和一句提示词，用户说「挂了 / 再见」时模型道别后挂断。评测的工具和提示词不变。
 3. 签出、报修要二次确认：第一次调用不执行，等用户下一句话之后同名同参再调一次才执行。评测里不确认。
 4. 不限连续生成次数（评测是 5 次），只在同一工具同样参数连续调用 5 次时停下，演示「把功能都过一遍」时不会中途停下。
-5. 电视从关到开要等 TV_ON_SECONDS 秒才生效、才把结果告诉模型，模拟真实电视的开机时间（本来就开着、或者关电视都不等）；
-   工具描述里要求模型先说一声再调用，免得用户以为卡住了。评测里立刻生效、描述不变。
+5. 设备接口按真实情况模拟：电视从关到开时，接口要卡 TV_ON_SECONDS 秒才返回（本来就开着、或者关电视都很快）。
+   所有工具都在后台线程调用，返回了才回填结果，期间照常对话；工具描述里要求模型开电视前先说一声，免得用户以为卡住了。
+   评测里立刻返回、描述不变。
 
 浏览器 ←→ 本服务（WebSocket）：上行是 16kHz PCM 二进制帧和 played 消息（某段回复播完了）；下行是 24kHz PCM 二进制帧
 （回复语音）和 JSON 消息（state / user / speech_stopped / assistant_delta / assistant_done / tool / interrupt / latency /
@@ -23,11 +24,12 @@ import asyncio
 import base64
 import copy
 import json
+import random
 import threading
 import time
 import webbrowser
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from dashscope.errors import DashScopeError
 from websockets.asyncio.server import ServerConnection, serve
@@ -64,19 +66,20 @@ NEED_CONFIRM = {
 REPEAT_LIMIT = 5
 MAX_RECOVER = 2  # 会话意外断开时连续重连的次数上限，超过就挂断
 
-TV_ON_SECONDS = 10  # 模拟真实电视从关到开的时间；等待期间用户照样可以说话、打断
+TV_ON_SECONDS = (10, 15)  # 模拟真实电视从关到开的耗时范围，每次随机，调用方事先不知道要多久
+TV_TOOLS = ("set_tv_power", "set_screen_source")  # 都发给电视，要排队
 # 工具等电视真正打开才返回，期间模型不会说话，所以要它调用前先说一声。不说明原因、只写「先告诉用户」时，
 # 一句话里有多个动作就常常不说（2026-12-22 实测 5/10，这样写 10/10）
 TV_ON_HINT = (
     "打开电视比较慢，要等电视真正打开才有结果，期间用户听不到任何声音，会以为卡住了。"
     "所以打开电视时，必须先说一句话告诉用户正在打开电视、请稍等，再在同一次回答里调用本工具。"
     "每次耗时不一样，不要说需要多长时间。"
+    "工具返回结果之前，电视都还没打开：这期间用户说别的事就照常处理，提到电视只能说还在打开，不能说已经打开。"
     "关闭电视很快，直接调用。"
 )
 # 结果只有 ok 时，模型会当成「指令已收到」，电视亮了还说「正在打开，请稍等」（2026-12-22 实测）
 TV_ON_DONE = "电视已经打开，不用再等。"
 TV_ALREADY_ON = "电视本来就开着，不用等。"
-TV_ON_CANCELLED = {"ok": False, "error": "电视还没打开完，用户就要求关闭，已取消打开"}
 
 PORT = 8765
 PAGE = Path(__file__).with_name("demo.html")
@@ -104,8 +107,16 @@ def classify_error(error: dict[str, Any]) -> tuple[Literal["retry_turn", "notify
     return "notify", json.dumps(error, ensure_ascii=False)
 
 
-def _is_tv_on(call: dict[str, Any]) -> bool:
-    return call["name"] == "set_tv_power" and bool(parse_args(call.get("arguments") or "{}").get("on"))
+def call_device(room: Room, name: str, arguments: str) -> str:
+    """模拟设备接口：和真实接口一样，设备做完才返回，慢的时候会一直卡着。换成真实设备时替换这里。"""
+    turning_on = name == "set_tv_power" and bool(parse_args(arguments).get("on"))
+    was_on = room.state["tv"]["on"]
+    if turning_on and not was_on:
+        time.sleep(random.uniform(*TV_ON_SECONDS))
+    result = json.loads(room.execute_json(name, arguments))
+    if turning_on and result["ok"]:
+        result["message"] = TV_ALREADY_ON if was_on else TV_ON_DONE
+    return json.dumps(result, ensure_ascii=False)
 
 
 def _demo_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -152,8 +163,8 @@ class DemoSession:
         self.config = config
         self.ending = False  # 模型已调用 end_call，等道别那一轮说完就挂断
         self.playout_seq = 0  # await_playout 的编号，跨会话递增，旧会话迟到的「播完了」对不上
-        self.tv_timer: threading.Timer | None = None  # 电视正在开机；是设备的状态，重连不影响
-        self.lock = threading.RLock()  # 读事件线程和页面「播完了」消息都会改会话状态
+        self.lanes: dict[str, threading.Thread] = {}  # 每台设备最近一次调用的线程，后来的排在它后面；重连不影响
+        self.lock = threading.RLock()  # 读事件线程、页面「播完了」消息、工具线程都会改会话状态
         self._reset_turn_state()
         self.log: SessionLog | None = None
         self.speech_stopped_at: float | None = None
@@ -301,7 +312,6 @@ class DemoSession:
         self.user_talking = False  # 用户已开口、服务端还没开始回答这句
         # 带工具的回复要等页面播完才执行：(编号, 工具调用, 这段是否出过声音)。生成比播放快，按生成完执行会「话没说到、设备先动」
         self.awaiting: tuple[int, list[dict[str, Any]], bool] | None = None
-        self.tv_waiting: list[dict[str, Any]] = []  # 等电视开机完成才回填结果的调用
 
     def _events(self, session):
         """读服务端事件。请求类错误（invalid_request_error）SDK 会抛出，处理后接着读；会话因此关闭时由 _recover 重连。"""
@@ -329,44 +339,7 @@ class DemoSession:
                 return
             _, calls, spoke = self.awaiting
             self.awaiting = None
-            self._run_tools(calls)
-            if not any(call in self.tv_waiting for call in calls):
-                self._after_tools(spoke)
-            elif self.tv_timer is None:  # 用定时器等，不占锁也不堵麦克风上行；已经在开机就跟着一起等，不重新计时
-                self._log("·", "tv_turning_on", seconds=TV_ON_SECONDS)
-                self.tv_timer = threading.Timer(TV_ON_SECONDS, self._on_tv_ready, (spoke,))
-                self.tv_timer.daemon = True
-                self.tv_timer.start()
-
-    def _on_tv_ready(self, spoke: bool) -> None:
-        """电视开机完成：这时才改状态、回填结果。等待期间用户可能说过话，不能和正在进行的回答撞上。"""
-        with self.lock:
-            if self.closed or self.tv_timer is None:  # 已挂断，或刚好在到点时被关掉
-                return
-            self.tv_timer = None
-            calls, self.tv_waiting = self.tv_waiting, []
-            if not calls:  # 等待期间重连过：电视照样打开，但新会话不认识之前的调用
-                self.room.execute("set_tv_power", {"on": True})
-                self.push({"type": "state", "state": self.room.state})
-                return
-            self._run_tools(calls, tv_ready=True)
-            if self.user_talking or self.awaiting is not None:
-                return  # 用户这句说完服务端会回答，或另一批工具执行完会再请求，那时都能看到电视的结果
-            if self.response_open or self.create_inflight:
-                self.owe_reply = True  # 等当前回答结束再说
-                return
-            self._after_tools(spoke)
-
-    def _cancel_tv_on(self) -> None:
-        """开机途中要求关电视：不再等，否则到点电视又自己亮了。"""
-        if self.tv_timer is not None:
-            self._log("·", "tv_on_cancelled")
-            self.tv_timer.cancel()
-            self.tv_timer = None
-        calls, self.tv_waiting = self.tv_waiting, []
-        for call in calls:
-            self.session.create_item({"type": "function_call_output", "call_id": call["call_id"],
-                                      "output": json.dumps(TV_ON_CANCELLED, ensure_ascii=False)})
+            self._run_tools(calls, spoke)
 
     def _after_tools(self, spoke: bool) -> None:
         if self.ending and spoke:  # 调 end_call 的同时已经道过别，不再多说一轮
@@ -402,37 +375,63 @@ class DemoSession:
         """距离判定用户说完过了多少毫秒，给页面画时间线。"""
         return None if self.speech_stopped_at is None else int((time.monotonic() - self.speech_stopped_at) * 1000)
 
-    def _run_tools(self, calls: list[dict[str, Any]], tv_ready: bool = False) -> None:
-        """按顺序执行并回填结果。电视从关到开的调用先放进 tv_waiting，等开机完成（tv_ready=True）再执行。"""
+    def _run_tools(self, calls: list[dict[str, Any]], spoke: bool) -> None:
+        """发起一次回答里的所有工具调用，不等结果；每个返回时由 _finish_tool 回填。"""
+        batch = {"left": len(calls), "spoke": spoke, "session": self.session}
         for call in calls:
-            if _is_tv_on(call) and not tv_ready and not self.room.state["tv"]["on"]:
-                self.tv_waiting.append(call)
-                continue
             if call["name"] == "end_call":
                 self.ending = True
-                self._log("·", "tool", name="end_call", ok=True)
-                self.push({"type": "tool", "name": "end_call", "args": {}, "result": {"ok": True}, "ms": self._since_stop()})
-                self.session.create_item({"type": "function_call_output", "call_id": call["call_id"], "output": '{"ok": true}'})
+                self._finish_tool(batch, call, '{"ok": true}')
                 continue
-            arguments = call.get("arguments") or "{}"
-            current = (call["name"], parse_args(arguments))
+            current = (call["name"], parse_args(call.get("arguments") or "{}"))
             self.repeats = self.repeats + 1 if current == self.last_call else 1
             self.last_call = current
             if call["name"] in CONFIRM_TOOLS and not self._confirmed(*current):
-                output = json.dumps(NEED_CONFIRM, ensure_ascii=False)
+                self._finish_tool(batch, call, json.dumps(NEED_CONFIRM, ensure_ascii=False))
             else:
-                output = self.room.execute_json(call["name"], arguments)
+                self._start_device_call(batch, call)
+
+    def _start_device_call(self, batch: dict[str, Any], call: dict[str, Any]) -> None:
+        """接口可能卡很久，放到后台线程调，不占锁，对话照常。发给同一台设备的按顺序来，不同设备互不等待。"""
+        lane = "tv" if call["name"] in TV_TOOLS else "other"
+        previous = self.lanes.get(lane)
+
+        def work() -> None:
+            if previous is not None:
+                previous.join()
+            self._log("·", "tool_call", name=call["name"], call_id=call["call_id"])
+            self._finish_tool(batch, call, call_device(self.room, call["name"], call.get("arguments") or "{}"))
+
+        self.lanes[lane] = self._spawn(work)
+
+    @staticmethod
+    def _spawn(work: Callable[[], None]) -> threading.Thread:
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        return thread
+
+    def _finish_tool(self, batch: dict[str, Any], call: dict[str, Any], output: str) -> None:
+        """一个工具返回了：回填结果；同一次回答里的都返回后，请模型说结果。"""
+        with self.lock:
+            if self.closed:
+                return
+            self.push({"type": "state", "state": self.room.state})
+            if batch["session"] is not self.session:  # 等待期间重连过：设备照样变了，但新会话不认识这次调用
+                return
             result = json.loads(output)
-            if _is_tv_on(call) and result["ok"]:
-                result["message"] = TV_ON_DONE if tv_ready else TV_ALREADY_ON
-                output = json.dumps(result, ensure_ascii=False)
-            elif call["name"] == "set_tv_power" and result["ok"]:
-                self._cancel_tv_on()
             self._log("·", "tool", name=call["name"], ok=result.get("ok"), error=result.get("error"))
-            self.push({"type": "tool", "name": call["name"], "args": parse_args(arguments),
+            self.push({"type": "tool", "name": call["name"], "args": parse_args(call.get("arguments") or "{}"),
                        "result": result, "ms": self._since_stop()})
             self.session.create_item({"type": "function_call_output", "call_id": call["call_id"], "output": output})
-        self.push({"type": "state", "state": self.room.state})
+            batch["left"] -= 1
+            if batch["left"]:
+                return
+            if self.user_talking or self.awaiting is not None:
+                return  # 用户这句说完服务端会回答，或另一批工具执行完会再请求，那时都能看到这次的结果
+            if self.response_open or self.create_inflight:
+                self.owe_reply = True  # 模型正在说别的，等它结束再说
+                return
+            self._after_tools(batch["spoke"])
 
     def _confirmed(self, name: str, args: dict[str, Any]) -> bool:
         """上一句话里提出、看到下一句用户的话后同名同参再调才放行；否则记为待确认（用户中间说了别的，旧的自然作废）。"""
