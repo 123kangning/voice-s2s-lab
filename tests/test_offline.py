@@ -461,6 +461,15 @@ def test_demo_runs_a_risky_tool_after_the_user_confirms():
     assert demo.room.state["issues"] == ["device"]
 
 
+def test_demo_tells_the_model_not_to_ask_by_itself_after_a_confirmed_operation():
+    # 2026-12-24 真实通话：签出过一次后，模型学着自己先问，用户确认了才第一次调用，又被系统问一遍
+    demo = _demo([_SPEECH, *_demo_report(1), _SPEECH, *_demo_report(2)])
+    items = []
+    demo.session.create_item = items.append
+    demo._read_events(demo.session)
+    assert "不要自己先问" in json.loads(items[-1]["output"])["message"]
+
+
 def test_demo_confirms_check_out_and_report_raised_together():
     # 2026-12-21 实测：模型在同一次回答里同时调签出和报修，只记一个待确认时两者互相覆盖，永远确认不了
     def both(i):

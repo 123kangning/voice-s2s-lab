@@ -62,6 +62,9 @@ NEED_CONFIRM = {
     "其他操作不受影响，照常执行。",
 }
 
+# 执行后也要提醒：模型会学着上一次的样子自己先问，等用户确认了才第一次调用，系统又问一遍（2026-12-24 真实通话）
+CONFIRM_USED = "已完成，这次确认已经用掉。以后用户再要签出或报修，不管之前问过没有，都立刻调用工具，不要自己先问，由系统决定是否需要确认。"
+
 # 不限总步数（「把功能都过一遍」很长但正常，用户开口也能随时打断）；只防死循环：同一工具同样参数连续调这么多次就不再请求
 REPEAT_LIMIT = 5
 MAX_RECOVER = 2  # 会话意外断开时连续重连的次数上限，超过就挂断
@@ -424,6 +427,9 @@ class DemoSession:
                 return
             self.push({"type": "state", "state": self.room.state})
             result = json.loads(output)
+            if call["name"] in CONFIRM_TOOLS and result.get("ok"):
+                result["message"] = CONFIRM_USED
+                output = json.dumps(result, ensure_ascii=False)
             self._log("·", "tool", name=call["name"], ok=result.get("ok"), error=result.get("error"))
             self.push({"type": "tool", "id": call["call_id"], "name": call["name"], "args": parse_args(call.get("arguments") or "{}"),
                        "result": result, "ms": self._since_stop()})
