@@ -62,14 +62,14 @@ uv 会自动准备 Python 3.11，不需要另装 Python。
 
 ### 启动 Live Demo
 
-Live Demo 和上面的 Demo 可以同时开着对比。除了百炼 Key，还要两样，缺了启动会直接退出：
+Live Demo 和上面的 Demo 可以同时开着对比。除了百炼 Key，还需要下面两项，缺少任何一项都无法启动：
 
 - `DASHSCOPE_WORKSPACE_ID`：业务空间 ID，地域是北京。
-- `DEEPSEEK_API_KEY`：后台办事用。申请方式见文末「如果用户还想跑评测」。上面第 4 步说的「只体验 Demo 可以不填」只对普通 Demo 成立。
+- `DEEPSEEK_API_KEY`：后台的 DeepSeek 要用。申请方式见文末「如果用户还想跑评测」。上面第 4 步说的「只体验 Demo 可以不填」只对普通 Demo 成立。
 
 运行 `uv run python -m voice_s2s_lab.demo_live`。这是常驻服务，不要等它结束。浏览器没自动打开就访问 http://localhost:8766 。
 
-按连接时长计费，静音也算。用完让用户点挂断（说「再见」不一定会自动挂断），再停掉这个进程。
+按连接时长计费，没人说话也会计费。用完让用户点挂断（说「再见」不一定会自动挂断），再停掉这个进程。
 
 ### 7. 收尾
 
