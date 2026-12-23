@@ -40,6 +40,8 @@ def _fn(name: str, description: str, properties: dict[str, Any], required: list[
     }
 
 
+# 只写「不支持」、不写该怎么办时，模型会自己改成最接近的数值（2026-12-23 实测「音量调到一百五」E1 5/5 调成 100）
+_OUT_OF_RANGE = "用户说的数值超出范围时，不要调用本工具，也不要自己改成最接近的数值；告诉用户支持的范围，问要调到多少。"
 _ON = {"type": "boolean", "description": "true 打开，false 关闭"}
 
 TOOLS: list[dict[str, Any]] = [
@@ -68,7 +70,7 @@ TOOLS: list[dict[str, Any]] = [
         "设置空调设定温度。用户给出具体度数时直接设置；"
         "说调高或调低 N 度时，先查询当前设定温度，再传计算后的结果。"
         "空调关着时会自动打开，不用另外调用 set_ac_power。"
-        "用户只说冷、热等感受而没有明确要求调节时，不要自行调节。",
+        "用户只说冷、热等感受而没有明确要求调节时，不要自行调节。只支持 16 到 30 度。" + _OUT_OF_RANGE,
         {"temperature": {"type": "integer", "minimum": 16, "maximum": 30, "description": "摄氏度"}},
         ["temperature"],
     ),
@@ -90,7 +92,7 @@ TOOLS: list[dict[str, Any]] = [
         "set_volume",
         "设置主机音量，电视的声音也是主机音量。用户给出数值时直接设置；"
         "要调大或调小时，先用 get_room_status 读出当前音量再计算，没说幅度时按 10 调整。"
-        "静音就是设为 0；取消静音但没给目标音量时不要猜测，问用户要调到多少。超出 0 到 100 的数值不支持。",
+        "静音就是设为 0；取消静音但没给目标音量时不要猜测，问用户要调到多少。只支持 0 到 100。" + _OUT_OF_RANGE,
         {"level": {"type": "integer", "minimum": 0, "maximum": 100}},
         ["level"],
     ),

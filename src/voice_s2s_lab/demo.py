@@ -83,8 +83,6 @@ TV_ON_HINT = (
 )
 # 不写明效果，用户问「签出后会怎样」时模型会编（2026-12-24 实测：「设备会重置」「记录离开时间」）
 CHECK_OUT_HINT = "签出只会释放会议室日程，其他什么都不影响。用户问签出后会怎样时只说这些，不要补充别的效果。"
-# 只写「不支持」、不写该怎么办时，模型会自己改成 100（2026-12-23 实测「音量调到一百五」5/5）
-OUT_OF_RANGE_HINT = "用户说的数值超出范围时，不要调用本工具，也不要自己改成最接近的数值；告诉用户支持的范围，问要调到多少。"
 # 结果只有 ok 时，模型会当成「指令已收到」，电视亮了还说「正在打开，请稍等」（2026-12-22 实测）
 TV_ON_DONE = "电视已经打开，不用再等。"
 TV_ALREADY_ON = "电视本来就开着，不用等。"
@@ -145,15 +143,13 @@ def call_device_or_timeout(room: Room, name: str, arguments: str) -> str:
 
 
 def _demo_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """评测工具加上 Demo 自己的：开电视、签出、音量、空调温度的描述各补一段说明，多一个 end_call。不改动评测共用的 TOOLS。"""
+    """评测工具加上 Demo 自己的：开电视、签出的描述各补一段说明，多一个 end_call。不改动评测共用的 TOOLS。"""
     tools = copy.deepcopy(tools)
     for tool in tools:
         if tool["function"]["name"] == "set_tv_power":
             tool["function"]["description"] += TV_ON_HINT
         elif tool["function"]["name"] == "check_out":
             tool["function"]["description"] += CHECK_OUT_HINT
-        elif tool["function"]["name"] in ("set_volume", "set_ac_temperature"):
-            tool["function"]["description"] += OUT_OF_RANGE_HINT
     return [*tools, END_CALL]
 
 
