@@ -10,6 +10,7 @@
 | `qwen-audio-3.1-realtime-flash` | 文本入 1.5，音频入 6，文本出 4.5，音频出 12（元/百万 token） | 输出语音时伴随的文字**不收费** | [官方模型页](https://help.aliyun.com/zh/model-studio/qwen-audio-3-1-realtime-flash) |
 | `qwen-audio-3.1-realtime-plus` | 5 / 40 / 40 / 150 | 同上 | [官方模型页](https://help.aliyun.com/zh/model-studio/qwen-audio-3-1-realtime-plus) |
 | `qwen3.8-omni-flash-realtime` | 1.5 / 6 / 4.5 / 12 | 输出语音时伴随的文字**另外收费** | [官方价格页](https://help.aliyun.com/zh/model-studio/model-pricing) |
+| `qwen-audio-3.1-live` | 0.00333 元/秒（约 12 元/小时） | 按**连接时长**，没人说话也计费；后台文本模型另算 | 2026-12-23 记录的北京地域价 |
 | 实时模型的缓存 | 无缓存折扣 | 每次 response 都按整段上下文计费 | [官方上下文缓存页](https://help.aliyun.com/zh/model-studio/context-cache)（支持列表里没有 realtime 模型） |
 | `paraformer-realtime-v2`（ASR） | 0.00024 元/秒 | 按输入音频时长；每月送 10 小时 | [官方价格页](https://help.aliyun.com/zh/model-studio/model-pricing) |
 | `qwen-audio-3.0-tts-flash`（TTS） | 1 元/万字符 | 按输入字符 | 二手资料，与官方旧价一致，**未在官方页直接核实**（3.1 版已改为按 token 计费） |
@@ -18,6 +19,29 @@
 
 DeepSeek 高峰时段是 UTC 工作日 01:00–04:00、06:00–10:00（北京时间 9:00–12:00、14:00–18:00），其余时间（含周末、中国法定假日）半价。
 `pricing.py` 一律按高峰价算，非高峰时段跑的数据，E0 的 LLM 部分会高估一倍。
+
+## 三种方案放一起比（2026-12-24 整理）
+
+| | 级联 | Realtime | Live |
+|---|---|---|---|
+| 模型 | paraformer + `deepseek-v4-pro` + TTS | `qwen-audio-3.1-realtime-flash` | `qwen-audio-3.1-live` + 后台 `deepseek-v4-pro` |
+| 准确率（同一批 64 句） | 182/192（94.8%） | **187/192（97.4%）** | 62/64（96.9%），只跑 1 遍 |
+| 说完到听见有内容的回复（中位数） | 2.8 秒 | **1.8 秒** | 至少 3.9 秒；0.2 秒就有「嗯」「好的」 |
+| 每轮成本（估算） | 0.65 分 | **0.58 分** | **约 4.3 分**（前台 3.9 + 后台约 0.4） |
+| 每千轮 | 6.5 元 | 5.8 元 | 约 43 元 |
+| 怎么计费 | 音频时长 + token + 字符 | token | 连接时长 + 后台 token |
+| 通话接着但没人说话 | 看 ASR 是否一直开着 | 没有新的回答就不产生 token 费用 | **照样计费**，挂着 1 小时约 12 元 |
+
+实际费用：2026-12-23 一天 Live 用了 7189 秒，约 **23.9 元**，绝大部分是开发测试，不能用来推算每轮成本。
+
+口径：
+
+- 级联、Realtime 是 2026-12-09 的正式评测，每句 3 遍。Live 是 2026-12-23 的 67 句单遍测试，这里去掉后来补的 3 条用例，只算同一批的 64 句；样本少，和 Realtime 的差距不说明问题。带上那 3 条条件句，同一天 Realtime 是 62/67，Live 是 65/67。
+- Live 的时延来自另一批测试（10 种普通指令），同一批里 Realtime 是 1.3 秒，所以差距比表里看着更大。页面的 0.4 秒播放缓冲没算在内。
+- Live 前台每轮成本按两通真人通话算：291 秒、25 句，平均 11.6 秒一句。说得越慢、停得越久越贵。后台没有记录用量，约 0.4 分是借用级联里同一个模型的花费估的。
+- DeepSeek 一律按高峰价，非高峰减半。
+
+各自错在哪、严不严重，见 [live-vs-realtime.md](live-vs-realtime.md)。
 
 ## 2026-12-08 冒烟对比（11 条用例、15 轮，每条 1 次）
 
