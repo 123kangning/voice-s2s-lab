@@ -62,16 +62,11 @@ class _Recorder:
     def __init__(self):
         self.tools = []
         self.finished = []
-        self.progress = []
         self.events = {}
         self.lock = threading.Lock()
 
     def hooks(self):
-        return Hooks(self._progress, self._tool, self._finish)
-
-    def _progress(self, task, text):
-        with self.lock:
-            self.progress.append((task.id, text))
+        return Hooks(self._tool, self._finish)
 
     def _tool(self, name, args, result):
         with self.lock:
@@ -231,8 +226,9 @@ def test_live_calls_to_the_same_device_queue_up(monkeypatch):
     opening = agent.submit(_task("open", "开电视", "打开电视", 1))
     try:
         assert entered.wait(1)
+        first = agent.lanes["tv"]
         closing = agent.submit(_task("close", "关电视", "关掉电视", 2))
-        assert _wait_until(lambda: any(text == "关闭电视：正在进行，还没有完成。" for _, text in rec.progress))
+        assert _wait_until(lambda: agent.lanes["tv"] is not first)
         queued = agent.lanes["tv"]
         assert _wait_until(queued.is_alive)
         queued.join(0.2)
@@ -443,13 +439,13 @@ def test_live_delegation_task_keeps_summary_user_text_and_recent_dialog():
     assert {"type": "speech_stopped"} in demo.pushed
 
 
-def test_live_sends_each_result_once_as_commentary_and_progress_as_thinking():
-    # 进度走 append_thinking；办完的结果走 append_commentary，每个委托只发一次
+def test_live_sends_each_result_once_as_commentary_and_no_progress():
+    # 办完的结果走 append_commentary，每个委托只发一次；进度不发，前台会照着念
     demo = _live()
     llm = _LLM()
     llm.add("把灯打开", _tool("c1", "set_light", '{"on": true}'), _text("灯已经打开"))
     llm.add("把灯关掉", _tool("c2", "set_light", '{"on": false}'), _text("灯已经关掉"))
-    agent = _agent(llm, demo.room, Hooks(demo._progress, demo._tool_done, demo._finished, demo._log))
+    agent = _agent(llm, demo.room, Hooks(demo._tool_done, demo._finished, demo._log))
     first = _task("del-9", "开灯", "把灯打开", 1)
     demo.tasks[first.id] = demo.session
     thread = agent.submit(first)
@@ -459,11 +455,7 @@ def test_live_sends_each_result_once_as_commentary_and_progress_as_thinking():
     thread = agent.submit(second)
     thread.join(2)
     assert demo.session.commentary == [("灯已经打开", "del-9"), ("灯已经关掉", "del-10")]
-    thinking = demo.session.thinking
-    assert [item[1] for item in thinking] == ["del-9", "del-9", "del-10", "del-10"]
-    assert any("正在进行" in text for text, _ in thinking)
-    assert any("已完成" in text for text, _ in thinking)
-    assert not any("set_" in text for text, _ in thinking)  # 前台可能照着念，不能带函数名
+    assert demo.session.thinking == []
     assert demo.room.state["light_on"] is False
 
 
@@ -475,13 +467,12 @@ def test_live_reconnect_drops_old_results_but_still_pushes_state(monkeypatch):
     demo.room.state["tv"]["on"] = False
     llm = _LLM()
     llm.add("打开电视", _tool("tv1", "set_tv_power", '{"on": true}'), _text("电视开好了"))
-    agent = _agent(llm, demo.room, Hooks(demo._progress, demo._tool_done, demo._finished, demo._log))
+    agent = _agent(llm, demo.room, Hooks(demo._tool_done, demo._finished, demo._log))
     task = _task("old", "开电视", "打开电视", 1)
     demo.tasks[task.id] = old
     thread = agent.submit(task)
     try:
         assert entered.wait(1)
-        assert any("正在进行" in text for text, _ in old.thinking)
         new = _FakeLive()
         demo._open = lambda: None
         demo.connect_session = lambda: new
@@ -551,7 +542,7 @@ def test_live_hangs_up_right_after_the_backend_ends_the_call():
     demo = _live()
     llm = _LLM()
     llm.add("再见", _tool("c1", "end_call", "{}"), _text(""))
-    agent = _agent(llm, demo.room, Hooks(demo._progress, demo._tool_done, demo._finished, demo._log))
+    agent = _agent(llm, demo.room, Hooks(demo._tool_done, demo._finished, demo._log))
     task = _task("bye", "挂断", "再见", 1)
     demo.tasks[task.id] = demo.session
     agent.submit(task).join(2)

@@ -5,8 +5,9 @@
 和 demo.py（Realtime）的区别：
 1. 模型边说边听，何时开口、停下由它自己决定。没有轮次，也没有「这次回答结束」的事件，所以设备可能在它说话时就动了。
 2. 前台不带工具。2026-12-23 实测让前台直接调工具，普通指令 21 次有 11 次没调，所以全部委托。
-3. 插话只影响说话，不会取消后台正在办的事。
-4. 对话字幕由我们保存，只用于页面显示和断线重连后写进新会话的提示词；交给后台的对话用百炼随委托带来的。
+3. 只把办完的结果交给前台（commentary），不发进度（thinking）：文档说进度不播报，2026-12-23 实测前台偶尔会照着念，还没办完就说办好了。
+4. 插话只影响说话，不会取消后台正在办的事。
+5. 对话字幕由我们保存，只用于页面显示和断线重连后写进新会话的提示词；交给后台的对话用百炼随委托带来的。
 需要 .env 里的 DASHSCOPE_WORKSPACE_ID（Live 只支持业务空间专属域名）和 DEEPSEEK_API_KEY。按连接时长计费，静音也算。
 """
 
@@ -82,7 +83,7 @@ class LiveDemoSession:
         self.room = Room()
         self.connect_session = lambda: client.audio.live.connect(model=self.MODEL)
         self.session = self.connect_session()
-        self.agent = LiveAgent(deepseek_config(), self.room, Hooks(self._progress, self._tool_done, self._finished, self._log))
+        self.agent = LiveAgent(deepseek_config(), self.room, Hooks(self._tool_done, self._finished, self._log))
         self.lock = threading.RLock()
         self.closed = self.ending = False
         self.failures = 0
@@ -209,12 +210,7 @@ class LiveDemoSession:
         self.push({"type": "speech_stopped"})  # 页面不说话时显示「思考中」
         self.agent.submit(task)
 
-    # —— 以下三个由后台线程调用 ——
-
-    def _progress(self, task: Task, text: str) -> None:
-        with self.lock:
-            if not self.closed and self.tasks.get(task.id) is self.session:
-                self._send(lambda: self.session.append_thinking(text, delegation_id=task.id))
+    # —— 以下两个由后台线程调用 ——
 
     def _tool_done(self, name: str, args: dict[str, Any], result: dict[str, Any]) -> None:
         with self.lock:

@@ -18,7 +18,6 @@ from voice_s2s_lab.config import DeepSeekConfig
 from voice_s2s_lab.demo import CONFIRM_TOOLS, END_CALL, NEED_CONFIRM, REPEAT_LIMIT, TV_TOOLS, call_device
 from voice_s2s_lab.room import TOOLS, Room, parse_args
 
-SWITCHES = {"set_light": "灯", "set_tv_power": "电视", "set_ac_power": "空调"}
 BACKEND_PROMPT = (
     "你是会议室控制的后台。前台语音助手负责听和说，把任务转给你；你调用工具办事，最后的回复由前台说给用户听。\n"
     "只办「这次的任务」。任务摘要可能漏掉条件，和用户原话不一致时以原话为准。\n"
@@ -31,14 +30,6 @@ BACKEND_PROMPT = (
     "用户要结束通话时调用 end_call。道别由前台说，不用你说。\n"
     "回复用简短自然的中文口语，一般一到两句话，不用列表和符号。只说工具已经返回的结果；还没返回的，说还在进行中。"
 )
-
-
-def _spoken(name: str, args: dict[str, Any]) -> str:
-    """操作的自然语言说法，发给前台的进度用它：前台可能照着念，不能出现函数名。"""
-    if name in SWITCHES:
-        return ("打开" if args.get("on") else "关闭") + SWITCHES[name]
-    description = next((tool["function"]["description"] for tool in TOOLS if tool["function"]["name"] == name), "未知操作")
-    return description.split("。")[0]
 
 
 @dataclass
@@ -58,7 +49,6 @@ class Task:
 class Hooks:
     """后台告诉会话发生了什么；都可能在后台线程里被调用。"""
 
-    progress: Callable[[Task, str], None]  # 进度：让前台知道，不用说出来
     tool_done: Callable[[str, dict[str, Any], dict[str, Any]], None]  # 工具返回：(名字, 参数, 结果)
     finished: Callable[[Task, str, bool], None]  # 办完：(任务, 要说的话, 是否挂断)
     log: Callable[..., None] = field(default=lambda *args, **fields: None)
@@ -172,8 +162,7 @@ class LiveAgent:
     def _start_device_call(
         self, task: Task, call_id: str, name: str, arguments: str, outputs: dict[str, str]
     ) -> threading.Thread:
-        label, spoken = f"{name}({arguments})", _spoken(name, parse_args(arguments))
-        step: list[str | None] = [label, None]
+        step: list[str | None] = [f"{name}({arguments})", None]
         lane = "tv" if name in TV_TOOLS else "other"
 
         def work(previous: threading.Thread | None) -> None:
@@ -185,13 +174,11 @@ class LiveAgent:
                 step[1] = output
             outputs[call_id] = output
             self.hooks.tool_done(name, parse_args(arguments), json.loads(output))
-            self.hooks.progress(task, f"{spoken}：{'已完成' if json.loads(output).get('ok') else '失败'}。")
 
         with self.lock:
             task.steps.append(step)
             thread = threading.Thread(target=work, args=(self.lanes.get(lane),), daemon=True)
             self.lanes[lane] = thread
-        self.hooks.progress(task, f"{spoken}：正在进行，还没有完成。")
         thread.start()
         return thread
 
