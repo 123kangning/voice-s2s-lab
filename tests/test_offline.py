@@ -593,10 +593,10 @@ class _SlowTv:
 
 
 def test_demo_hints_do_not_leak_into_the_eval_tools():
-    from voice_s2s_lab.demo import CHECK_OUT_HINT, TV_ON_HINT, _demo_tools
+    from voice_s2s_lab.demo import CHECK_OUT_HINT, OUT_OF_RANGE_HINT, TV_ON_HINT, _demo_tools
     from voice_s2s_lab.room import TOOLS
 
-    for hint in (TV_ON_HINT, CHECK_OUT_HINT):
+    for hint in (TV_ON_HINT, CHECK_OUT_HINT, OUT_OF_RANGE_HINT):
         assert hint in json.dumps(_demo_tools(TOOLS), ensure_ascii=False)
         assert hint not in json.dumps(TOOLS, ensure_ascii=False)
 
