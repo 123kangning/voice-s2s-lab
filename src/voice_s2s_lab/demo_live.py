@@ -65,6 +65,7 @@ SILENCE_PEAK = 100  # 峰值低于它的算静音帧
 # 服务端不说话时也一直推静音帧。说话中间的停顿要照播，否则会卡；连续静音这么久才算说完，之后的不发给页面，否则页面一直显示「正在回答」。
 # 做法和 1.5 秒都来自阿里开源的 qwen-audio-agent（qwen-live-protocol.mjs 的 outputIdleMs）
 OUTPUT_IDLE_S = 1.5
+PLAY_BUFFER_S = 0.4  # 页面先攒这么久再播。语音是边生成边到的，缓冲小了会断；同样取自 qwen-audio-agent（audio.js 的 initialBufferSeconds）
 CLOSE_TIMEOUT_S = 2  # 发出 session.close 后最多等这么久，和百炼官方示例一致
 
 
@@ -105,6 +106,7 @@ class LiveDemoSession:
         self.log = SessionLog.open()
         print(f"排查日志：{self.log.display}", flush=True)
         self._open()
+        self.push({"type": "buffer", "seconds": PLAY_BUFFER_S})
         self.push({"type": "state", "state": self.room.state})
 
     def _open(self) -> None:

@@ -655,6 +655,7 @@ function addError(text) {
 
 // —— 播放回复语音（24kHz PCM），经过分析器以便语音球跟着声音跳动 ——
 let ctx, stream, ws, analyser, nextTime = 0, playing = [], micLevel = 0, phase = "idle", thinking = false;
+let bufferS = 0.05;  // 没有存货时先攒多久再播；Live 的语音边生成边到，由服务端调大
 function play(buf) {
   const pcm = new Int16Array(buf);
   const audio = ctx.createBuffer(1, pcm.length, 24000);
@@ -662,7 +663,7 @@ function play(buf) {
   for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
   const src = ctx.createBufferSource();
   src.buffer = audio; src.connect(analyser);
-  nextTime = Math.max(nextTime, ctx.currentTime + 0.05);
+  if (nextTime < ctx.currentTime) nextTime = ctx.currentTime + bufferS;  // 只在播空了才重新攒，还有存货就接着播
   src.start(nextTime); nextTime += audio.duration;
   playing.push(src); src.onended = () => { playing = playing.filter((x) => x !== src); };
 }
@@ -732,6 +733,7 @@ async function start() {
     if (e.data instanceof ArrayBuffer) { play(e.data); return; }
     const m = JSON.parse(e.data);
     if (m.type === "state") applyState(m.state);
+    else if (m.type === "buffer") bufferS = m.seconds;
     else if (m.type === "interrupt") { stopPlayback(); thinking = false; newTurn(); }
     else if (m.type === "new_turn") newTurn();  // Live 没有轮次，由服务端决定何时另起一段；不打断正在播的语音
     else if (m.type === "speech_stopped") { thinking = true; if (!turn) newTurn(); }
