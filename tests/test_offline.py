@@ -625,6 +625,20 @@ def test_demo_blocking_tv_call_does_not_hold_up_the_conversation(monkeypatch):
     assert "已经打开" in tv.items[-1]["output"]  # 写明已打开，模型才不会说「正在打开」
 
 
+def test_demo_device_that_never_returns_times_out_and_frees_the_queue(monkeypatch):
+    # 一直不返回：到点回填一次「不知道有没有成功」并请模型说明；同一台设备后面的操作接着做
+    monkeypatch.setattr("voice_s2s_lab.demo.DEVICE_TIMEOUT_S", 0.05)
+    tv = _SlowTv(monkeypatch)
+    tv.say(_call(1, "set_tv_power", on=True), _call(2, "set_screen_source", source="hdmi"))
+    tv.demo.lanes["tv"].join(5)
+    outputs = {item["call_id"]: json.loads(item["output"]) for item in tv.items}
+    assert outputs["c1"]["error"] == "timeout" and outputs["c2"]["ok"] is True
+    assert tv.demo.session.responses == 1
+    tv.gate.set()  # 迟到的返回不再回填第二次
+    threading.Event().wait(0.05)
+    assert tv.done == ["c1", "c2"]
+
+
 def test_demo_tool_result_does_not_collide_with_another_answer(monkeypatch):
     tv = _SlowTv(monkeypatch)
     tv.say(_call(1, "set_tv_power", on=True))

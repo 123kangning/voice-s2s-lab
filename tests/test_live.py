@@ -213,6 +213,25 @@ def test_live_blocking_tv_does_not_hold_up_another_delegation(monkeypatch):
     assert rec.reply("tv") == ("tv", "电视开好了", False)
 
 
+def test_live_device_that_never_returns_ends_the_delegation(monkeypatch):
+    # 设备一直不返回：到点把「不知道有没有成功」交给后台，委托照样能办完
+    monkeypatch.setattr("voice_s2s_lab.demo.DEVICE_TIMEOUT_S", 0.05)
+    gate, _ = _block_tv(monkeypatch)
+    room = Room()
+    room.state["tv"]["on"] = False
+    llm = _LLM()
+    llm.add("打开电视", _tool("tv1", "set_tv_power", '{"on": true}'), _text("电视没有响应"))
+    rec = _Recorder()
+    agent = _agent(llm, room, rec.hooks())
+    try:
+        agent.submit(_task("tv", "开电视", "打开电视", 1))
+        rec.wait("tv")
+        assert rec.tools[0][2]["error"] == "timeout"
+        assert rec.reply("tv") == ("tv", "电视没有响应", False)
+    finally:
+        gate.set()
+
+
 def test_live_calls_to_the_same_device_queue_up(monkeypatch):
     # 开机途中要求关：先开完再关，最后一定是关着的
     gate, entered = _block_tv(monkeypatch)

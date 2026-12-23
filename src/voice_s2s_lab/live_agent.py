@@ -15,7 +15,7 @@ from typing import Any, Callable
 from openai import OpenAI
 
 from voice_s2s_lab.config import DeepSeekConfig
-from voice_s2s_lab.demo import CONFIRM_TOOLS, END_CALL, NEED_CONFIRM, REPEAT_LIMIT, TV_TOOLS, call_device
+from voice_s2s_lab.demo import CONFIRM_TOOLS, END_CALL, NEED_CONFIRM, REPEAT_LIMIT, TV_TOOLS, call_device_or_timeout
 from voice_s2s_lab.room import TOOLS, Room, parse_args
 
 BACKEND_PROMPT = (
@@ -169,7 +169,7 @@ class LiveAgent:
             if previous is not None:
                 previous.join()
             self.hooks.log("·", "tool_call", name=name, call_id=call_id)
-            output = call_device(self.room, name, arguments)
+            output = call_device_or_timeout(self.room, name, arguments)
             with self.lock:
                 step[1] = output
             outputs[call_id] = output

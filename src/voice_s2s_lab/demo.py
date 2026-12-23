@@ -80,6 +80,14 @@ TV_ON_HINT = (
 # 结果只有 ok 时，模型会当成「指令已收到」，电视亮了还说「正在打开，请稍等」（2026-12-22 实测）
 TV_ON_DONE = "电视已经打开，不用再等。"
 TV_ALREADY_ON = "电视本来就开着，不用等。"
+DEVICE_TIMEOUT_S = 60  # 从真正发给设备算起，排队的时间不算
+# 超时只说明没等到结果，设备可能做了也可能没做，所以不自动重试
+DEVICE_TIMEOUT = {
+    "ok": False, "error": "timeout",
+    # 不写明「已经不再等」，模型会接着说「正在打开，请稍等」（2026-12-23 实测 3/3）
+    "message": "等待已经结束：设备没有响应，不确定有没有成功。现在告诉用户设备没有响应、不确定是否成功，并问要不要查一下状态或再试一次。"
+    "不要说正在进行或请稍等，也不要说已经做好；用户同意前不要重试。",
+}
 
 PORT = 8765
 PAGE = Path(__file__).with_name("demo.html")
@@ -117,6 +125,15 @@ def call_device(room: Room, name: str, arguments: str) -> str:
     if turning_on and result["ok"]:
         result["message"] = TV_ALREADY_ON if was_on else TV_ON_DONE
     return json.dumps(result, ensure_ascii=False)
+
+
+def call_device_or_timeout(room: Room, name: str, arguments: str) -> str:
+    """最多等 DEVICE_TIMEOUT_S 秒。超时后那次调用没法中止，只是不再等它，同一台设备后面的操作接着做。"""
+    outputs: list[str] = []
+    thread = threading.Thread(target=lambda: outputs.append(call_device(room, name, arguments)), daemon=True)
+    thread.start()
+    thread.join(DEVICE_TIMEOUT_S)
+    return outputs[0] if outputs else json.dumps(DEVICE_TIMEOUT, ensure_ascii=False)
 
 
 def _demo_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -400,7 +417,7 @@ class DemoSession:
             if previous is not None:
                 previous.join()
             self._log("·", "tool_call", name=call["name"], call_id=call["call_id"])
-            self._finish_tool(batch, call, call_device(self.room, call["name"], call.get("arguments") or "{}"))
+            self._finish_tool(batch, call, call_device_or_timeout(self.room, call["name"], call.get("arguments") or "{}"))
 
         self.lanes[lane] = self._spawn(work)
 
