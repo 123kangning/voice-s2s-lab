@@ -228,9 +228,9 @@ class DemoSession:
                         self.log.server(event)
                     kind = event.get("type")
                     if kind == "input_audio_buffer.speech_started":
-                        self.last_call, self.repeats = None, 0  # 新的一句，重复次数重新算
                         self.user_talking = True
-                        self.awaiting = None  # 还没播完的那段被打断，带的工具不执行，和被打断的回复同一规则
+                        self._run_awaiting_now()
+                        self.last_call, self.repeats = None, 0  # 新的一句，重复次数重新算
                         self.push({"type": "interrupt"})  # 用户开口：页面立刻停掉正在播的回复
                     elif kind == "input_audio_buffer.speech_stopped":
                         self.speech_stopped_at, self.first_audio_sent = time.monotonic(), False
@@ -349,7 +349,7 @@ class DemoSession:
                         self._answer_if_owed()  # 当前 response 已经结束时，不会再有 response.done 来触发补答
 
     def on_played(self, seq: int) -> None:
-        """页面报告第 seq 段回复已播完：这时才执行它带的工具，再请求下一轮。被打断作废或对不上编号的报告忽略。"""
+        """页面报告第 seq 段回复已播完：这时才执行它带的工具，再请求下一轮。用户插话时已经提前执行过的，迟到的报告忽略。"""
         with self.lock:
             self._log("←", "played", id=seq)
             if self.awaiting is None or self.awaiting[0] != seq:
@@ -357,6 +357,19 @@ class DemoSession:
             _, calls, spoke = self.awaiting
             self.awaiting = None
             self._run_tools(calls, spoke)
+
+    def _run_awaiting_now(self) -> None:
+        """话还没播完用户就开口：只停语音，已经发起的工具马上执行，不能丢。丢了模型也不知道，会一直以为在办
+        （2026-12-24 真实通话：说了正在打开电视，其实没执行）。挂断例外：用户还要说话就不挂，并告诉模型。"""
+        if self.awaiting is None:
+            return
+        _, calls, spoke = self.awaiting
+        self.awaiting = None
+        for call in calls:
+            if call["name"] == "end_call":
+                output = json.dumps({"ok": False, "message": "用户又开口了，没有挂断，继续通话。"}, ensure_ascii=False)
+                self.session.create_item({"type": "function_call_output", "call_id": call["call_id"], "output": output})
+        self._run_tools([call for call in calls if call["name"] != "end_call"], spoke)
 
     def _after_tools(self, spoke: bool) -> None:
         if self.ending and spoke:  # 调 end_call 的同时已经道过别，不再多说一轮

@@ -544,12 +544,28 @@ def test_demo_runs_tools_only_after_the_page_reports_playout():
     assert demo.session.responses == 1
 
 
-def test_demo_drops_tools_when_the_user_interrupts_before_playout():
+def test_demo_still_runs_tools_when_the_user_speaks_before_playout():
+    # 2026-12-24 真实通话：「正在打开电视」差 0.2 秒播完时用户开口，调用被丢掉，模型还以为在办
     demo = _demo([*_demo_tool(1), {"type": "input_audio_buffer.speech_started"}], played=False)
+    items = []
+    demo.session.create_item = items.append
     demo._read_events(demo.session)
-    demo.on_played(1)  # 打断后页面那边迟到的回报
-    assert demo.room.state["light_on"] is False
-    assert demo.session.responses == 0
+    assert demo.room.state["light_on"] is True
+    assert demo.session.responses == 0  # 用户正在说，说完服务端会自己回答
+    demo.on_played(1)  # 打断后页面那边迟到的回报，不会再执行一遍
+    assert [item["call_id"] for item in items] == ["c1"]
+
+
+def test_demo_does_not_hang_up_when_the_user_speaks_over_the_goodbye():
+    # 道别还没播完用户又开口：不挂断，并告诉模型没挂
+    demo = _demo([])
+    items = []
+    demo.session.create_item = items.append
+    demo.awaiting = (1, [{"name": "end_call", "arguments": "{}", "call_id": "bye"}], True)
+    demo.user_talking = True
+    demo._run_awaiting_now()
+    assert demo.ending is False and {"type": "hangup"} not in demo.pushed
+    assert [item["call_id"] for item in items] == ["bye"] and json.loads(items[0]["output"])["ok"] is False
 
 
 def test_demo_ignores_a_playout_report_for_another_reply():
