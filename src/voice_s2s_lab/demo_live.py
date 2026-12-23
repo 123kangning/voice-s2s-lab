@@ -6,7 +6,7 @@
 1. 模型边说边听，何时开口、停下由它自己决定。没有轮次，也没有「这次回答结束」的事件，所以设备可能在它说话时就动了。
 2. 前台不带工具。2026-12-23 实测让前台直接调工具，普通指令 21 次有 11 次没调，所以全部委托。
 3. 插话只影响说话，不会取消后台正在办的事。
-4. 对话文字由我们保存，断线重连后写进新会话的提示词。
+4. 对话字幕由我们保存，只用于页面显示和断线重连后写进新会话的提示词；交给后台的对话用百炼随委托带来的。
 需要 .env 里的 DASHSCOPE_WORKSPACE_ID（Live 只支持业务空间专属域名）和 DEEPSEEK_API_KEY。按连接时长计费，静音也算。
 """
 
@@ -60,8 +60,10 @@ Backend tools:
 
 如果回答依赖后端处理结果，请先将任务委派给后端，再作答。委派时完整保留用户的原话和条件。
 等待期间不要猜测结果，也不要说已经做好。"""
-DIALOG_LINES = 20  # 交给后台、以及重连后带上的最近对话条数
-SILENCE_PEAK = 100  # 服务端不说话时也一直推静音帧；峰值低于它的不发给页面，否则页面一直显示「正在回答」
+SILENCE_PEAK = 100  # 峰值低于它的算静音帧
+# 服务端不说话时也一直推静音帧。说话中间的停顿要照播，否则会卡；连续静音这么久才算说完，之后的不发给页面，否则页面一直显示「正在回答」。
+# 做法和 1.5 秒都来自阿里开源的 qwen-audio-agent（qwen-live-protocol.mjs 的 outputIdleMs）
+OUTPUT_IDLE_S = 1.5
 CLOSE_TIMEOUT_S = 2  # 发出 session.close 后最多等这么久，和百炼官方示例一致
 
 
@@ -84,6 +86,7 @@ class LiveDemoSession:
         self.lock = threading.RLock()
         self.closed = self.ending = False
         self.failures = 0
+        self.quiet_s = OUTPUT_IDLE_S  # 助手已经连续静音多久；到 OUTPUT_IDLE_S 就是没在说话
         self.dialog: list[list[str]] = []  # [说话人, 文字]，同一个人连续说的合并成一条
         self.reader: threading.Thread | None = None  # 读当前会话事件的线程
         self.tasks: dict[str, Any] = {}  # 正在办的委托 → 它所属的会话；重连后旧委托的编号就失效了
@@ -107,7 +110,7 @@ class LiveDemoSession:
         self.session.connect()
         instructions = FRONT_PROMPT
         if self.dialog:
-            instructions += "\n刚才断线重连过，这是之前的对话，接着聊，不要重复办已经办过的事：\n" + self._recent()
+            instructions += "\n刚才断线重连过，这是之前的对话，接着聊，不要重复办已经办过的事：\n" + self._transcript()
         self.session.update_session(
             model=FRONT_MODEL, instructions=instructions, modalities=["text", "audio"],
             turn_detection={"type": "duplex"}, delegation={"type": "client"},
@@ -130,8 +133,8 @@ class LiveDemoSession:
     def on_played(self, seq: int) -> None:
         """Realtime 版页面协议里的「播完了」；Live 不等播完，用不到。"""
 
-    def _recent(self) -> str:
-        return "\n".join(f"{who}：{text}" for who, text in self.dialog[-DIALOG_LINES:])
+    def _transcript(self) -> str:
+        return "\n".join(f"{who}：{text}" for who, text in self.dialog)
 
     def _read_events(self, session) -> None:
         reason = "Live 会话被服务端关闭"
@@ -154,10 +157,12 @@ class LiveDemoSession:
             return
         elif kind == "session.output_audio.delta":
             pcm = base64.b64decode(event["delta"])
-            if not is_silent(pcm):
+            self.quiet_s = self.quiet_s + len(pcm) / 2 / 24000 if is_silent(pcm) else 0.0
+            if self.quiet_s < OUTPUT_IDLE_S:
                 self.push(pcm)
         elif kind == "session.output_audio.interrupted":
             self._log("←", kind)
+            self.quiet_s = OUTPUT_IDLE_S
             self.push({"type": "interrupt"})
         elif kind == "session.input_transcript.delta":
             self._on_heard(event.get("delta", ""))
@@ -191,11 +196,13 @@ class LiveDemoSession:
             self.dialog.append([who, text])
 
     def _on_delegation(self, session, event: dict[str, Any]) -> None:
-        said = [m for m in (event.get("context") or {}).get("messages") or [] if m.get("role") == "user"]
+        messages = (event.get("context") or {}).get("messages") or []
+        said = [m for m in messages if m.get("role") == "user"]
         last = said[-1] if said else {}
         task = Task(
             id=event["delegation_id"], summary=event.get("summary") or "", user_text=last.get("content") or "",
-            dialog=self._recent(), utterance=last.get("item_id") or "",
+            dialog="\n".join(f"{'用户' if m.get('role') == 'user' else '助手'}：{m.get('content') or ''}" for m in messages),
+            utterance=last.get("item_id") or "",
         )
         self._log("←", event["type"], delegation_id=task.id, summary=task.summary, user_text=task.user_text, item_id=task.utterance)
         self.tasks[task.id] = session

@@ -10,7 +10,7 @@ import threading
 import time
 
 from voice_s2s_lab.demo import MAX_RECOVER, REPEAT_LIMIT
-from voice_s2s_lab.demo_live import LiveDemoSession, is_silent
+from voice_s2s_lab.demo_live import OUTPUT_IDLE_S, LiveDemoSession, is_silent
 from voice_s2s_lab.live_agent import Hooks, LiveAgent, Task
 from voice_s2s_lab.room import Room
 
@@ -49,7 +49,7 @@ class _LLM:
         content = kwargs["messages"][1]["content"]
         with self.lock:
             self.seen.append(content)
-            queue = next((items for key, items in self.queues.items() if key in content), None)
+            queue = next((items for key, items in self.queues.items() if f"用户原话：{key}" in content), None)
             if not queue:
                 raise AssertionError(f"没有为这次请求准备回复：{content[:160]}")
             step = queue.pop(0)
@@ -103,7 +103,7 @@ def _agent(llm, room, hooks):
     agent.hooks = hooks
     agent.lock = threading.Lock()
     agent.lanes = {}
-    agent.running = {}
+    agent.tasks = []
     agent.pending = {}
     return agent
 
@@ -130,7 +130,7 @@ def _wait_until(pred, timeout=1):
     while time.monotonic() < deadline:
         if pred():
             return True
-        time.sleep(0.005)
+        threading.Event().wait(0.005)  # 不用 time.sleep：它可能已被 _block_tv 换掉
     return False
 
 
@@ -170,6 +170,7 @@ def _live():
     demo.closed = False
     demo.ending = False
     demo.failures = 0
+    demo.quiet_s = OUTPUT_IDLE_S
     demo.dialog = []
     demo.reader = None
     demo.tasks = {}
@@ -231,7 +232,7 @@ def test_live_calls_to_the_same_device_queue_up(monkeypatch):
     try:
         assert entered.wait(1)
         closing = agent.submit(_task("close", "关电视", "关掉电视", 2))
-        assert _wait_until(lambda: any("false" in text and "已发给设备" in text for _, text in rec.progress))
+        assert _wait_until(lambda: any(text == "关闭电视：正在进行，还没有完成。" for _, text in rec.progress))
         queued = agent.lanes["tv"]
         assert _wait_until(queued.is_alive)
         queued.join(0.2)
@@ -327,7 +328,8 @@ def test_live_request_includes_user_text_running_work_and_pending_confirms(monke
         rec.wait("look")
         request = next(content for content in llm.seen if "原话在这里" in content)
         assert "用户原话：原话在这里" in request
-        assert '还没办完的操作：set_tv_power({"on": true})' in request
+        assert '- 「打开电视」（开电视）正在办\n  - set_tv_power({"on": true})：已发给设备，还没返回' in request
+        assert "- 「我要签出」（签出）已办完\n  - check_out({})：还没执行，等用户确认\n  - 已告诉用户：请确认签出" in request
         assert "已经问过用户、等待确认的操作：check_out({})" in request
     finally:
         gate.set()
@@ -391,19 +393,35 @@ def test_is_silent_compares_the_peak_to_the_threshold():
     assert not is_silent(_pcm(-100))
 
 
-def test_live_does_not_push_silent_audio():
-    # 静音帧不推给页面；有声帧原样推
+def test_live_keeps_pauses_inside_speech_and_drops_silence_after_it():
+    # 没开口时的静音不推；开口后的停顿照推；连续静音满 1.5 秒算说完，之后不推；再开口又恢复
     demo = _live()
-    _audio(demo, 0, 99, -50)
+    half_second = [0] * 12000
+    _audio(demo, *half_second)
     assert demo.pushed == []
     voiced = _audio(demo, 0, 100)
-    assert demo.pushed == [voiced]
+    pause = _audio(demo, *half_second)
+    again = _audio(demo, 0, 100)
+    assert demo.pushed == [voiced, pause, again]
+    for _ in range(5):
+        _audio(demo, *half_second)
+    assert demo.pushed == [voiced, pause, again, pause, pause]
+    _audio(demo, 0, 100)
+    assert demo.pushed == [voiced, pause, again, pause, pause, voiced]
+
+
+def test_live_drops_silence_right_after_an_interruption():
+    # 被打断就是不说了，后面的静音不用再推
+    demo = _live()
+    voiced = _audio(demo, 0, 100)
+    demo._on_event(demo.session, {"type": "session.output_audio.interrupted"})
+    _audio(demo, 0, 0)
+    assert demo.pushed == [voiced, {"type": "interrupt"}]
 
 
 def test_live_delegation_task_keeps_summary_user_text_and_recent_dialog():
-    # 委托事件变成后台任务：摘要用事件里的，原话用上下文最后一条用户的话，最近对话用页面已经记下的
+    # 委托事件变成后台任务：摘要用事件里的，原话用上下文最后一条用户的话，最近对话直接用百炼随委托带来的
     demo = _live()
-    demo.dialog = [["用户", "先别动空调"], ["助手", "好"]]
     captured = []
     demo.agent = _Bag(submit=lambda task: captured.append(task))
     demo._on_delegation(demo.session, {
@@ -419,7 +437,7 @@ def test_live_delegation_task_keeps_summary_user_text_and_recent_dialog():
     task = captured[0]
     assert task.id == "del-1" and task.summary == "关掉灯光"
     assert task.user_text == "把灯关掉"
-    assert task.dialog == "用户：先别动空调\n助手：好"
+    assert task.dialog == "助手：在听\n用户：昨天说的不算\n用户：把灯关掉"
     assert task.utterance == "item_7"  # 用服务端给的编号认是哪一句话
     assert demo.tasks["del-1"] is demo.session
     assert {"type": "speech_stopped"} in demo.pushed
@@ -443,8 +461,9 @@ def test_live_sends_each_result_once_as_commentary_and_progress_as_thinking():
     assert demo.session.commentary == [("灯已经打开", "del-9"), ("灯已经关掉", "del-10")]
     thinking = demo.session.thinking
     assert [item[1] for item in thinking] == ["del-9", "del-9", "del-10", "del-10"]
-    assert any("已发给设备" in text for text, _ in thinking)
-    assert any("已返回" in text for text, _ in thinking)
+    assert any("正在进行" in text for text, _ in thinking)
+    assert any("已完成" in text for text, _ in thinking)
+    assert not any("set_" in text for text, _ in thinking)  # 前台可能照着念，不能带函数名
     assert demo.room.state["light_on"] is False
 
 
@@ -462,7 +481,7 @@ def test_live_reconnect_drops_old_results_but_still_pushes_state(monkeypatch):
     thread = agent.submit(task)
     try:
         assert entered.wait(1)
-        assert any("已发给设备" in text for text, _ in old.thinking)
+        assert any("正在进行" in text for text, _ in old.thinking)
         new = _FakeLive()
         demo._open = lambda: None
         demo.connect_session = lambda: new
